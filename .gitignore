@@ -23,3 +23,6 @@ local.properties
 *.zip
 .DS_Store
 Thumbs.db
+
+# Separate public repo for the Google homepage/privacy pages
+github-pages/
