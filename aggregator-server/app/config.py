@@ -59,6 +59,11 @@ def firebase_client_options() -> dict | None:
 def fernet() -> Fernet:
     """Encryption key for stored Google tokens, generated once into the data volume."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if not os.access(DATA_DIR, os.W_OK):
+        raise RuntimeError(
+            f"{DATA_DIR} is not writable by the app. On the server run: "
+            "docker compose exec -u root api chown -R app:app /data"
+        )
     key_file = DATA_DIR / "secret.key"
     if not key_file.exists():
         try:

@@ -10,8 +10,11 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends curl ca-certificates bash \
  && rm -rf /var/lib/apt/lists/*
 
-# Never run as root inside the container.
-RUN useradd --create-home --uid 1000 app
+# Never run as root inside the container. /data is the app-data volume (encryption key,
+# embedding model); owning it here means a fresh Docker volume is created writable for "app".
+RUN useradd --create-home --uid 1000 app \
+ && mkdir -p /data \
+ && chown app:app /data
 USER app
 WORKDIR /home/app
 ENV PATH="/home/app/.local/bin:${PATH}"

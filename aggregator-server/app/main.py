@@ -319,6 +319,8 @@ def google_connect(body: GoogleConnectIn) -> dict:
         return google_api.exchange_code(body.server_auth_code)
     except RuntimeError as exc:
         raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # show the real cause on the phone instead of a bare 500
+        raise HTTPException(500, f"{type(exc).__name__}: {exc}") from exc
 
 
 @app.delete("/google/accounts/{account_id}", dependencies=auth, status_code=204)
