@@ -58,13 +58,13 @@ ssh-keygen -t ed25519 -f ~/.ssh/aggregator_deploy -N "" -C aggregator-server
 cat ~/.ssh/aggregator_deploy.pub
 ```
 
-Add that line on GitHub: this repo → **Settings → Deploy keys → Add deploy key** (leave
-"Allow write access" off). Then:
+Add that line on GitHub at <https://github.com/EmilSlvavov/aggregator/settings/keys/new>
+(title "server", leave "Allow write access" off). Then:
 
 ```bash
-# b) Clone (replace YOUR_GITHUB_USER)
-GIT_SSH_COMMAND="ssh -i ~/.ssh/aggregator_deploy -o IdentitiesOnly=yes" \
-  git clone git@github.com:YOUR_GITHUB_USER/aggregator.git ~/aggregator
+# b) Clone
+GIT_SSH_COMMAND="ssh -i ~/.ssh/aggregator_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+  git clone git@github.com:EmilSlvavov/aggregator.git ~/aggregator
 cd ~/aggregator && git config core.sshCommand "ssh -i ~/.ssh/aggregator_deploy -o IdentitiesOnly=yes"
 
 # c) Stop the old copy and bring over its settings and backups (data volumes are kept)
