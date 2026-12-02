@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aggregator Privacy Policy</title>
+  <meta name="description" content="How the Aggregator personal app uses Google user data.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>Privacy policy</h1>
+    <p class="lede">Aggregator · last updated 2 December 2026</p>
+    <nav><a href="index.html">← Home</a></nav>
+  </header>
+
+  <p>Aggregator is a personal, self-hosted application used only by its developer. This policy
+    explains what Google user data it accesses, how that data is used, and how it can be removed.</p>
+
+  <h2>Data the app accesses</h2>
+  <p>With the account owner's permission, the app requests these read-only Google permissions:</p>
+  <ul>
+    <li><strong>Google Classroom</strong>: the list of courses, course announcements, assignments
+      (including due dates), course materials, and the names of course members who posted them.</li>
+    <li><strong>Gmail metadata</strong>: the sender address of new emails, used only to detect
+      Google Classroom notification emails. Email bodies and attachments are never read.</li>
+  </ul>
+  <p>The app cannot post, edit, delete, or send anything in Google Classroom or Gmail.</p>
+
+  <h2>How the data is used</h2>
+  <ul>
+    <li>To show the account owner their course information and summaries in the app.</li>
+    <li>To decide which items are relevant (for example assignments, deadlines, exam dates) and to
+      write short summaries of them. This analysis is done with Anthropic's Claude AI model.</li>
+    <li>To send the account owner a notification when relevant new information appears.</li>
+  </ul>
+
+  <h2>Where the data is stored</h2>
+  <p>Data is stored on a private server controlled by the account owner. Google access tokens are
+    stored encrypted. Data is sent only to the services needed to provide the features above:
+    Google (to read the data), Anthropic (for AI analysis), and Google Firebase (to deliver
+    notifications to the owner's phone).</p>
+
+  <h2>Sharing</h2>
+  <p>Google user data is not sold, not used for advertising, and not shared with anyone else.
+    No humans read the data except the account owner.</p>
+
+  <h2>Limited Use</h2>
+  <p>Aggregator's use and transfer of information received from Google APIs adheres to the
+    <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API
+    Services User Data Policy</a>, including the Limited Use requirements.</p>
+
+  <h2>Removing access and deleting data</h2>
+  <ul>
+    <li>Disconnect the Google account in the app (Sources → + Add → Disconnect). This deletes the
+      stored access token and stops all collection.</li>
+    <li>Access can also be revoked at any time at
+      <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.</li>
+    <li>Removing a course in the app permanently deletes everything collected from it.</li>
+  </ul>
+
+  <h2>Contact</h2>
+  <p>Questions about this policy can be sent to the developer through the contact email shown on
+    the app's Google sign-in screen.</p>
+
+  <footer>Aggregator · personal project</footer>
+</main>
+</body>
+</html>
