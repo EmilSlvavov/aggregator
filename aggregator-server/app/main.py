@@ -109,6 +109,7 @@ _LIMITS = {
     "max_links_per_item": (0, 10),
     "classroom_poll_minutes": (5, 1440),
     "gmail_poll_seconds": (60, 3600),
+    "classroom_backfill_days": (7, 730),
 }
 
 
@@ -210,8 +211,8 @@ def delete_source(source_id: int) -> None:
 
 
 @app.post("/sources/{source_id}/sync", dependencies=auth, status_code=202)
-def sync_source(source_id: int) -> dict:
-    """Manual 'check now'. Chats update by themselves; Classroom courses are fetched on demand."""
+def sync_source(source_id: int, full: bool = False) -> dict:
+    """Manual 'check now' (full=true: import all posts, no date limit). Chats update by themselves."""
     source = store.get_source(source_id)
     if source is None:
         raise HTTPException(404, "source not found")
@@ -219,7 +220,8 @@ def sync_source(source_id: int) -> dict:
         return {"status": "automatic", "reason": "chat messages arrive automatically from the phone"}
     if not source["enabled"]:
         raise HTTPException(400, "turn the course on first")
-    store.enqueue("sync_classroom", {"source_id": source_id}, unique=True)
+    payload = {"source_id": source_id, "full": True} if full else {"source_id": source_id}
+    store.enqueue("sync_classroom", payload, unique=True)
     return {"status": "queued"}
 
 

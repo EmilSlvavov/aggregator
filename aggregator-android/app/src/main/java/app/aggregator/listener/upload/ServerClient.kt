@@ -106,6 +106,7 @@ data class AgentSettings(
     val allowedDomains: List<String>,
     val matching: Boolean,
     val classroomPollMinutes: Int,
+    val classroomBackfillDays: Int,
 )
 
 /** Blocking client for the aggregator server. Call from a background thread. */
@@ -142,7 +143,8 @@ class ServerClient(private val baseUrl: String, private val token: String) {
         JSONArray(ok("GET", "/jobs/stats")).objects().associate { it.getString("status") to it.getInt("n") }
 
     /** Manual "check now" (Classroom courses). Returns the server's status text. */
-    fun syncSource(id: Long): String = JSONObject(ok("POST", "/sources/$id/sync", JSONObject())).optString("status")
+    fun syncSource(id: Long, full: Boolean = false): String =
+        JSONObject(ok("POST", "/sources/$id/sync?full=$full", JSONObject())).optString("status")
 
     // ---------- optional features ----------
 
@@ -173,7 +175,8 @@ class ServerClient(private val baseUrl: String, private val token: String) {
                 .put("max_links_per_item", s.maxLinksPerItem)
                 .put("allowed_domains", JSONArray(s.allowedDomains))
                 .put("matching", s.matching)
-                .put("classroom_poll_minutes", s.classroomPollMinutes),
+                .put("classroom_poll_minutes", s.classroomPollMinutes)
+                .put("classroom_backfill_days", s.classroomBackfillDays),
         ),
     ).toSettings()
 
@@ -330,6 +333,7 @@ private fun JSONObject.toSettings() = AgentSettings(
     allowedDomains = optJSONArray("allowed_domains")?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty(),
     matching = optBoolean("matching", true),
     classroomPollMinutes = optInt("classroom_poll_minutes", 15),
+    classroomBackfillDays = optInt("classroom_backfill_days", 120),
 )
 
 private fun CapturedMessage.toIngestJson(): JSONObject = JSONObject().apply {

@@ -19,7 +19,7 @@ log = logging.getLogger("google")
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 CLASSROOM = "https://classroom.googleapis.com/v1"
 GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
-BACKFILL_DAYS = 14  # on first sync, only import posts from the last two weeks
+MAX_PAGES = 6  # per post type and sync: up to 300 announcements/assignments/materials
 
 _tokens: dict[int, tuple[str, float]] = {}
 _tokens_lock = threading.Lock()
@@ -206,14 +206,19 @@ def compose_item(kind: str, obj: dict) -> tuple[str, dict]:
     return body, meta
 
 
-def sync_course(source_id: int) -> int:
-    """Fetch recent posts of one course and store new or edited ones. Returns count stored."""
+def sync_course(source_id: int, full: bool = False) -> int:
+    """Fetch a course's posts and store new or edited ones. Returns count stored.
+
+    Imports posts updated within `classroom_backfill_days` before the course was added
+    (or everything when full=True). Already-stored posts are skipped by their id+updateTime.
+    """
     source = store.get_source(source_id)
     if source is None or not source["enabled"] or source["kind"] != "classroom":
         return 0
     account_id = int(source["config"].get("account_id", 0))
     course_id = source["external_ref"]
-    since = (source["created_at"] - timedelta(days=BACKFILL_DAYS))
+    backfill_days = int(store.get_settings()["classroom_backfill_days"])
+    since = None if full else source["created_at"] - timedelta(days=backfill_days)
     names: dict[str, str | None] = {}
 
     def author(user_id: str | None) -> str | None:
@@ -231,35 +236,52 @@ def sync_course(source_id: int) -> int:
         ("coursework", "courseWork", "courseWork"),
         ("material", "courseWorkMaterials", "courseWorkMaterial"),
     ]
-    stored = 0
+    found = stored = too_old = 0
+    errors: list[str] = []
     try:
         for kind, path, key in endpoints:
-            params = {"pageSize": 20}
-            if kind != "material":
-                params["orderBy"] = "updateTime desc"
-            try:
-                data = _get(account_id, f"{CLASSROOM}/courses/{course_id}/{path}", params)
-            except RuntimeError as exc:  # e.g. a scope not granted for one type
-                log.warning("course %s %s: %s", course_id, path, exc)
-                continue
-            for obj in data.get(key, []):
-                if obj.get("state") not in (None, "PUBLISHED"):
-                    continue
-                updated = _parse_time(obj.get("updateTime")) or _parse_time(obj.get("creationTime"))
-                if updated and updated < since:
-                    continue
-                body, meta = compose_item(kind, obj)
-                status, _ = store.store_item(
-                    source,
-                    external_id=f"{kind}:{obj['id']}:{obj.get('updateTime', '')}",
-                    body=body,
-                    author=author(obj.get("creatorUserId")),
-                    published_at=_parse_time(obj.get("creationTime")),
-                    url=obj.get("alternateLink"),
-                    metadata=meta,
-                )
-                stored += status == "queued"
-        store.set_source_status(source_id, f"synced, {stored} new")
+            page, pages = None, 0
+            while True:
+                params = {"pageSize": 50}
+                if kind != "material":
+                    params["orderBy"] = "updateTime desc"
+                if page:
+                    params["pageToken"] = page
+                try:
+                    data = _get(account_id, f"{CLASSROOM}/courses/{course_id}/{path}", params)
+                except RuntimeError as exc:  # e.g. a permission not granted for one post type
+                    log.warning("course %s %s: %s", course_id, path, exc)
+                    errors.append(f"{kind}: no access")
+                    break
+                for obj in data.get(key, []):
+                    if obj.get("state") not in (None, "PUBLISHED"):
+                        continue
+                    found += 1
+                    updated = _parse_time(obj.get("updateTime")) or _parse_time(obj.get("creationTime"))
+                    if since and updated and updated < since:
+                        too_old += 1
+                        continue
+                    body, meta = compose_item(kind, obj)
+                    status, _ = store.store_item(
+                        source,
+                        external_id=f"{kind}:{obj['id']}:{obj.get('updateTime', '')}",
+                        body=body,
+                        author=author(obj.get("creatorUserId")),
+                        published_at=_parse_time(obj.get("creationTime")),
+                        url=obj.get("alternateLink"),
+                        metadata=meta,
+                    )
+                    stored += status == "queued"
+                page, pages = data.get("nextPageToken"), pages + 1
+                if not page or pages >= MAX_PAGES:
+                    break
+        summary = f"synced: {found} posts, {stored} new"
+        if too_old:
+            summary += f", {too_old} older than {backfill_days} days skipped"
+        if errors:
+            summary += "; " + ", ".join(errors)
+        store.set_source_status(source_id, summary)
+        log.info("course %s: %s", course_id, summary)
     except GoogleAuthError as exc:
         store.set_source_status(source_id, "reconnect Google account")
         raise

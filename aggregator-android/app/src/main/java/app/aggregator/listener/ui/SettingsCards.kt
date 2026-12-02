@@ -154,6 +154,11 @@ fun AgentSettingsCard() {
             SliderRow("Check Classroom every (min)", s.classroomPollMinutes, 5, 60, "New posts are also caught within ~2 min via Gmail") {
                 save(s.copy(classroomPollMinutes = it))
             }
+            SliderRow(
+                "Import Classroom history (days)", s.classroomBackfillDays, 7, 365,
+                "How far back posts are imported for a course. Older posts: \"Import everything\" on the course.",
+                steps = 0,
+            ) { save(s.copy(classroomBackfillDays = it)) }
             message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         }
     }
@@ -168,7 +173,15 @@ private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Un
 }
 
 @Composable
-private fun SliderRow(label: String, value: Int, min: Int, max: Int, hint: String, onChange: (Int) -> Unit) {
+private fun SliderRow(
+    label: String,
+    value: Int,
+    min: Int,
+    max: Int,
+    hint: String,
+    steps: Int = (max - min - 1).coerceAtLeast(0),
+    onChange: (Int) -> Unit,
+) {
     var current by remember(value) { mutableStateOf(value.toFloat()) }
     Column {
         Text("$label: ${current.roundToInt()}")
@@ -177,7 +190,7 @@ private fun SliderRow(label: String, value: Int, min: Int, max: Int, hint: Strin
             onValueChange = { current = it },
             onValueChangeFinished = { onChange(current.roundToInt()) },
             valueRange = min.toFloat()..max.toFloat(),
-            steps = (max - min - 1).coerceAtLeast(0),
+            steps = steps,
         )
         Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }

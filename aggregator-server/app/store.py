@@ -15,6 +15,7 @@ DEFAULT_SETTINGS = {
     "allowed_domains": [],          # empty = any public website (blocked list still applies)
     "matching": True,               # detect the same fact across sources
     "classroom_poll_minutes": 15,
+    "classroom_backfill_days": 120,  # how far back to import when a course is added
     "gmail_poll_seconds": 120,
 }
 

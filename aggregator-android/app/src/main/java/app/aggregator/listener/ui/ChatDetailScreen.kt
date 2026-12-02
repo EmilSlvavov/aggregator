@@ -122,13 +122,15 @@ fun ChatDetailScreen(initial: Source, onBack: () -> Unit) {
                         onEditInterests = { editingInterests = true },
                         onDelete = { confirmDelete = true },
                         onSync = if (source.kind == "classroom") {
-                            {
+                            { full ->
                                 val client = ServerClient.fromSettings(context)
                                 if (client != null) {
                                     scope.launch {
                                         error = try {
-                                            withContext(Dispatchers.IO) { client.syncSource(source.id) }
-                                            "Checking the course now. Pull Refresh in a minute."
+                                            withContext(Dispatchers.IO) { client.syncSource(source.id, full) }
+                                            if (full) "Importing all posts of this course. New items appear as the AI " +
+                                                "analyses them (tap Refresh)."
+                                            else "Checking the course now. Tap Refresh in a minute."
                                         } catch (e: CancellationException) {
                                             throw e
                                         } catch (e: Exception) {
@@ -223,7 +225,7 @@ private fun SettingsCard(
     onToggle: (Boolean) -> Unit,
     onEditInterests: () -> Unit,
     onDelete: () -> Unit,
-    onSync: (() -> Unit)?,
+    onSync: ((full: Boolean) -> Unit)?,
 ) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -241,7 +243,10 @@ private fun SettingsCard(
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = onEditInterests) { Text("Edit interests") }
-                if (onSync != null) OutlinedButton(onClick = onSync) { Text("Check now") }
+                if (onSync != null) OutlinedButton(onClick = { onSync(false) }) { Text("Check now") }
+            }
+            if (onSync != null) {
+                OutlinedButton(onClick = { onSync(true) }) { Text("Import everything") }
             }
             source.lastStatus?.let {
                 Text(

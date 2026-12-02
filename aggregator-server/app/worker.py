@@ -271,11 +271,11 @@ def notify(item: dict, source: dict, facts: dict, relations: list[dict]) -> None
 
 # ---------- I/O lane ----------
 
-def sync_classroom(source_id: int) -> None:
+def sync_classroom(source_id: int, full: bool = False) -> None:
     from . import google_api
 
     try:
-        stored = google_api.sync_course(source_id)
+        stored = google_api.sync_course(source_id, full=full)
     except google_api.GoogleAuthError as exc:
         raise PermanentError(str(exc)) from exc
     log.info("classroom source %s synced: %s new", source_id, stored)
@@ -319,7 +319,7 @@ def scheduler_tick() -> None:
 HANDLERS = {
     "analyze_item": lambda p: analyze_item(p["raw_item_id"]),
     "explore_link": lambda p: explore_link(p["resource_id"]),
-    "sync_classroom": lambda p: sync_classroom(p["source_id"]),
+    "sync_classroom": lambda p: sync_classroom(p["source_id"], bool(p.get("full"))),
     "poll_gmail": lambda p: poll_gmail(p["account_id"]),
 }
 
