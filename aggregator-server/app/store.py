@@ -1,0 +1,115 @@
+"""Shared database operations used by the API and the worker."""
+
+import hashlib
+from datetime import datetime
+
+from psycopg.types.json import Jsonb
+
+from . import db
+
+DEFAULT_SETTINGS = {
+    "notifications": True,          # push a notification for each new relevant item
+    "link_exploration": True,       # follow links found in relevant items
+    "max_link_depth": 1,            # 1 = links in the item; 2 = also links found on those pages
+    "max_links_per_item": 3,
+    "allowed_domains": [],          # empty = any public website (blocked list still applies)
+    "matching": True,               # detect the same fact across sources
+    "classroom_poll_minutes": 15,
+    "gmail_poll_seconds": 120,
+}
+
+
+def content_hash(text: str) -> str:
+    return hashlib.sha256(" ".join(text.split()).lower().encode()).hexdigest()
+
+
+def get_settings() -> dict:
+    with db.pool().connection() as conn:
+        rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
+    merged = dict(DEFAULT_SETTINGS)
+    merged.update({r["key"]: r["value"] for r in rows if r["key"] in DEFAULT_SETTINGS})
+    return merged
+
+
+def update_settings(changes: dict) -> dict:
+    with db.pool().connection() as conn:
+        for key, value in changes.items():
+            if key not in DEFAULT_SETTINGS:
+                continue
+            conn.execute(
+                """INSERT INTO app_settings (key, value) VALUES (%s, %s)
+                   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value""",
+                (key, Jsonb(value)),
+            )
+        conn.commit()
+    return get_settings()
+
+
+def enqueue(kind: str, payload: dict, *, unique: bool = False, conn=None) -> bool:
+    """Queue a job. With unique=True, skip if an identical job is already queued or running."""
+    sql_unique = """INSERT INTO jobs (kind, payload)
+                    SELECT %s, %s
+                    WHERE NOT EXISTS (SELECT 1 FROM jobs
+                                       WHERE kind = %s AND payload = %s AND status IN ('queued', 'running'))
+                    RETURNING id"""
+    params = (kind, Jsonb(payload), kind, Jsonb(payload))
+
+    def run(c):
+        if unique:
+            return c.execute(sql_unique, params).fetchone() is not None
+        c.execute("INSERT INTO jobs (kind, payload) VALUES (%s, %s)", (kind, Jsonb(payload)))
+        return True
+
+    if conn is not None:
+        return run(conn)
+    with db.pool().connection() as c:
+        created = run(c)
+        c.commit()
+        return created
+
+
+def store_item(
+    source: dict,
+    *,
+    external_id: str,
+    body: str,
+    author: str | None = None,
+    published_at: datetime | None = None,
+    url: str | None = None,
+    metadata: dict | None = None,
+) -> tuple[str, int | None]:
+    """Store one raw item for an enabled source and queue its analysis.
+
+    Returns (status, raw_item_id): 'queued', or 'duplicate' when already stored.
+    """
+    digest = content_hash(body)
+    with db.pool().connection() as conn:
+        dup = conn.execute(
+            "SELECT id FROM raw_items WHERE source_id = %s AND content_hash = %s LIMIT 1",
+            (source["id"], digest),
+        ).fetchone()
+        if dup:
+            return "duplicate", dup["id"]
+        row = conn.execute(
+            """INSERT INTO raw_items (source_id, external_id, author, published_at, body, url, metadata, content_hash)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+               ON CONFLICT (source_id, external_id) DO NOTHING
+               RETURNING id""",
+            (source["id"], external_id, author, published_at, body, url, Jsonb(metadata or {}), digest),
+        ).fetchone()
+        if row is None:
+            return "duplicate", None
+        enqueue("analyze_item", {"raw_item_id": row["id"]}, conn=conn)
+        conn.commit()
+        return "queued", row["id"]
+
+
+def get_source(source_id: int) -> dict | None:
+    with db.pool().connection() as conn:
+        return conn.execute("SELECT * FROM sources WHERE id = %s", (source_id,)).fetchone()
+
+
+def set_source_status(source_id: int, status: str) -> None:
+    with db.pool().connection() as conn:
+        conn.execute("UPDATE sources SET last_run_at = now(), last_status = %s WHERE id = %s", (status, source_id))
+        conn.commit()

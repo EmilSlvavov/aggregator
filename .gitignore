@@ -1,0 +1,25 @@
+# Secrets and server data: never commit
+.env
+**/secrets/
+**/backups/
+*.keystore
+*.jks
+
+# Python
+__pycache__/
+*.pyc
+
+# Android / Gradle
+.gradle/
+.kotlin/
+build/
+local.properties
+*.apk
+.idea/
+*.iml
+
+# Archives / OS
+*.rar
+*.zip
+.DS_Store
+Thumbs.db

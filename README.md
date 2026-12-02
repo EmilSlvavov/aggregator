@@ -1,0 +1,127 @@
+# Aggregator
+
+Personal AI information aggregator: an Android app captures chat messages (Messenger, WhatsApp,
+Telegram, Viber) and a self-hosted server pulls Google Classroom. Claude, running on your Pro
+subscription, filters and summarises everything, follows useful links, spots the same fact
+across sources, and pushes a notification when something relevant appears.
+
+| Folder | What |
+|---|---|
+| `aggregator-server/` | Docker stack for the Ubuntu server (API, AI worker, Postgres, Tailscale, backups) |
+| `aggregator-android/` | The Android app (Kotlin, Jetpack Compose) |
+
+Day-to-day details: [server README](aggregator-server/README.md), [app README](aggregator-android/README.md).
+
+---
+
+## Setup for v0.3 (push notifications, Classroom, link exploration, matching)
+
+Link exploration and cross-source matching work with no setup. Push notifications and Classroom
+need a free Google project (steps 1-2, done in the browser). Then one visit to the server (step 3).
+
+### 1. Firebase (push notifications), about 5 min
+
+1. Go to <https://console.firebase.google.com> → **Create a project** (any name, Analytics off).
+2. On the project page click the **Android** icon to add an app:
+   package name **`app.aggregator.listener`** → **Register app** → **Download google-services.json**.
+   Skip the remaining SDK steps (the app gets this config from your server).
+3. ⚙ **Project settings → Service accounts → Generate new private key**. Save the file as
+   **`service-account.json`**.
+
+Keep both files for step 3. `service-account.json` is a secret: don't share or commit it.
+
+### 2. Google Cloud (Classroom + Gmail trigger), about 10 min
+
+Use the **same project** at <https://console.cloud.google.com> (pick it in the top bar).
+
+1. **APIs & Services → Library**: enable **Google Classroom API** and **Gmail API**.
+2. **Google Auth Platform → Branding**: app name (e.g. "Aggregator"), your email as support and
+   developer contact. **Audience**: *External*, then **Publish app** (status *In production*;
+   in *Testing* Google logs you out every 7 days). Google will show an "unverified app" warning
+   at sign-in; that's expected for a personal app.
+3. **Clients → Create client → Web application** (name "aggregator-server") → **Create**.
+   Copy the **Client ID** and **Client secret** for step 3.
+4. **Clients → Create client → Android**: package **`app.aggregator.listener`**,
+   SHA-1 **`B0:17:BC:D1:34:8F:55:57:B4:42:90:2E:9C:4A:8C:6F:A0:BB:7A:5A`**
+   (the debug key this app is built with) → **Create**. Nothing to copy.
+
+> If signing in later says *"Access blocked: … your administrator"*, your university blocks
+> third-party apps on its Google accounts. That can only be changed by the university's admin.
+
+### 3. Server: move to the Git repo and update (one visit)
+
+On the server:
+
+```bash
+# a) A read-only key so the server can pull this private repo
+ssh-keygen -t ed25519 -f ~/.ssh/aggregator_deploy -N "" -C aggregator-server
+cat ~/.ssh/aggregator_deploy.pub
+```
+
+Add that line on GitHub: this repo → **Settings → Deploy keys → Add deploy key** (leave
+"Allow write access" off). Then:
+
+```bash
+# b) Clone (replace YOUR_GITHUB_USER)
+GIT_SSH_COMMAND="ssh -i ~/.ssh/aggregator_deploy -o IdentitiesOnly=yes" \
+  git clone git@github.com:YOUR_GITHUB_USER/aggregator.git ~/aggregator
+cd ~/aggregator && git config core.sshCommand "ssh -i ~/.ssh/aggregator_deploy -o IdentitiesOnly=yes"
+
+# c) Stop the old copy and bring over its settings and backups (data volumes are kept)
+cd ~/aggregator-server && docker compose down
+cp ~/aggregator-server/.env ~/aggregator/aggregator-server/
+mv ~/aggregator-server/backups ~/aggregator/aggregator-server/
+mkdir -p ~/aggregator/aggregator-server/secrets
+```
+
+Copy the two files from step 1 into `~/aggregator/aggregator-server/secrets/`, e.g. from your PC:
+
+```powershell
+scp "$env:USERPROFILE\Downloads\google-services.json" "$env:USERPROFILE\Downloads\service-account.json" USER@SERVER:~/aggregator/aggregator-server/secrets/
+```
+
+Add the Google client from step 2 to `~/aggregator/aggregator-server/.env`
+(`nano ~/aggregator/aggregator-server/.env`):
+
+```
+GOOGLE_CLIENT_ID=....apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=....
+GITHUB_TOKEN=            # optional, see below
+```
+
+```bash
+# d) Build and start the new version
+cd ~/aggregator/aggregator-server && ./update.sh
+docker compose logs --tail 20 worker   # should end with "google=True, push=True"
+```
+
+The old `~/aggregator-server` folder can be deleted once everything works. From now on,
+updating is always: `cd ~/aggregator/aggregator-server && ./update.sh`.
+
+Optional GitHub token (5,000 instead of 60 GitHub requests/hour for link exploration):
+GitHub → Settings → Developer settings → Fine-grained tokens → generate with **no** permissions
+(public repositories only) → put it in `.env` as `GITHUB_TOKEN`, then `./update.sh`.
+
+**Server resources:** the matching model adds ~300-500 MB RAM and ~300 MB disk (downloaded
+once on first use). Check with `free -h`; 4 GB+ total is recommended.
+
+### 4. Phone
+
+1. **Settings → Push notifications → Enable & test**: a test notification should arrive.
+2. **Sources → + Add → Connect Google account** → pick your university account → allow
+   (Advanced → continue past the unverified warning). Tick your courses → **Add selected**.
+3. **Settings → AI agent**: link depth, links per item, allowed sites, Classroom check interval.
+
+## How the pieces fit
+
+```
+Phone ─ notification listener ─► /ingest ┐
+Google Classroom ◄── every 15 min / on Classroom email (Gmail, ~2 min) ── worker (I/O lane)
+                                          ▼
+                         Postgres (raw items, versions, provenance)
+                                          ▼
+              worker (AI lane, Claude Pro): Haiku triage → Sonnet extraction
+                 ├─ matching: local multilingual embeddings → Haiku "same fact?" check
+                 ├─ link exploration: GitHub API / public web (safe fetch) → Sonnet summary
+                 └─ push: Firebase Cloud Messaging → phone notification → tap opens the source
+```

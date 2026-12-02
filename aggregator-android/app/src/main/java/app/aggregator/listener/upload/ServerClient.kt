@@ -1,0 +1,351 @@
+package app.aggregator.listener.upload
+
+import android.content.Context
+import app.aggregator.listener.data.CapturedMessage
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.time.Instant
+import java.util.concurrent.TimeUnit
+
+data class HttpResult(val code: Int, val body: String)
+
+/** Non-2xx answer from the server; [code] 401 means the API token is wrong. */
+class ServerException(val code: Int, message: String) : IOException(message)
+
+// ---------- API models ----------
+
+data class Source(
+    val id: Long,
+    val kind: String,
+    val externalRef: String,
+    val name: String,
+    val enabled: Boolean,
+    val interestProfile: String,
+    val lastRunAt: String?,
+    val lastStatus: String?,
+)
+
+data class Triage(val relevant: Boolean, val confidence: Double, val category: String, val reason: String)
+
+data class Link(val url: String, val description: String)
+
+data class Extraction(
+    val title: String,
+    val category: String,
+    val summary: String,
+    val postedBy: String?,
+    val deadline: String?,
+    val keyPoints: List<String>,
+    val links: List<Link>,
+    val actionRequired: Boolean,
+)
+
+data class ExploredLink(
+    val url: String,
+    val depth: Int,
+    val status: String,
+    val title: String?,
+    val summary: String?,
+    val keyPoints: List<String>,
+    val relevant: Boolean,
+    val parentUrl: String?,
+)
+
+data class RelatedItem(
+    val itemId: Long,
+    val sourceId: Long,
+    val sourceName: String,
+    val relation: String,     // same | update | related
+    val explanation: String?,
+    val direction: String,    // newer = this item is the newer one
+    val title: String?,
+)
+
+data class Item(
+    val id: Long,
+    val author: String?,
+    val body: String,
+    val url: String?,
+    val publishedAt: String?,
+    val collectedAt: String?,
+    val triage: Triage?,
+    val extraction: Extraction?,
+    val links: List<ExploredLink> = emptyList(),
+    val related: List<RelatedItem> = emptyList(),
+)
+
+data class FirebaseConfig(val projectId: String, val senderId: String, val appId: String, val apiKey: String)
+
+data class AppConfig(
+    val firebase: FirebaseConfig?,
+    val googleWebClientId: String?,
+    val googleScopes: List<String>,
+)
+
+data class GoogleAccount(val id: Long, val email: String, val status: String)
+
+data class Course(
+    val id: String,
+    val name: String,
+    val section: String?,
+    val accountId: Long,
+    val accountEmail: String,
+    val sourceId: Long?,
+)
+
+data class AgentSettings(
+    val notifications: Boolean,
+    val linkExploration: Boolean,
+    val maxLinkDepth: Int,
+    val maxLinksPerItem: Int,
+    val allowedDomains: List<String>,
+    val matching: Boolean,
+    val classroomPollMinutes: Int,
+)
+
+/** Blocking client for the aggregator server. Call from a background thread. */
+class ServerClient(private val baseUrl: String, private val token: String) {
+
+    // ---------- used by the uploader ----------
+
+    @Throws(IOException::class)
+    fun health(): HttpResult = request("GET", "/health", null)
+
+    @Throws(IOException::class)
+    fun ingest(message: CapturedMessage): HttpResult = request("POST", "/ingest", message.toIngestJson())
+
+    // ---------- used by the Chats screens ----------
+
+    fun sources(): List<Source> = JSONArray(ok("GET", "/sources")).objects().map { it.toSource() }
+
+    fun setEnabled(id: Long, enabled: Boolean): Source =
+        JSONObject(ok("PATCH", "/sources/$id", JSONObject().put("enabled", enabled))).toSource()
+
+    fun setInterestProfile(id: Long, profile: String): Source =
+        JSONObject(ok("PATCH", "/sources/$id", JSONObject().put("interest_profile", profile))).toSource()
+
+    fun deleteSource(id: Long) {
+        ok("DELETE", "/sources/$id")
+    }
+
+    fun items(sourceId: Long, relevantOnly: Boolean, limit: Int = 200): List<Item> =
+        JSONArray(ok("GET", "/sources/$sourceId/items?relevant_only=$relevantOnly&limit=$limit"))
+            .objects().map { it.toItem() }
+
+    /** Job counts by status, e.g. {"queued": 2, "done": 40}. */
+    fun jobStats(): Map<String, Int> =
+        JSONArray(ok("GET", "/jobs/stats")).objects().associate { it.getString("status") to it.getInt("n") }
+
+    /** Manual "check now" (Classroom courses). Returns the server's status text. */
+    fun syncSource(id: Long): String = JSONObject(ok("POST", "/sources/$id/sync", JSONObject())).optString("status")
+
+    // ---------- optional features ----------
+
+    fun appConfig(): AppConfig {
+        val json = JSONObject(ok("GET", "/app-config"))
+        val fb = json.optJSONObject("firebase")?.let {
+            FirebaseConfig(it.getString("project_id"), it.getString("sender_id"), it.getString("app_id"), it.getString("api_key"))
+        }
+        val scopes = json.optJSONArray("google_scopes")?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty()
+        return AppConfig(fb, json.str("google_web_client_id"), scopes)
+    }
+
+    fun registerDevice(token: String) {
+        ok("POST", "/devices", JSONObject().put("token", token))
+    }
+
+    fun testPush(): Int = JSONObject(ok("POST", "/devices/test", JSONObject())).optInt("delivered")
+
+    fun settings(): AgentSettings = JSONObject(ok("GET", "/settings")).toSettings()
+
+    fun saveSettings(s: AgentSettings): AgentSettings = JSONObject(
+        ok(
+            "PUT", "/settings",
+            JSONObject()
+                .put("notifications", s.notifications)
+                .put("link_exploration", s.linkExploration)
+                .put("max_link_depth", s.maxLinkDepth)
+                .put("max_links_per_item", s.maxLinksPerItem)
+                .put("allowed_domains", JSONArray(s.allowedDomains))
+                .put("matching", s.matching)
+                .put("classroom_poll_minutes", s.classroomPollMinutes),
+        ),
+    ).toSettings()
+
+    fun googleAccounts(): List<GoogleAccount> = JSONArray(ok("GET", "/google/accounts")).objects().map {
+        GoogleAccount(it.getLong("id"), it.getString("email"), it.optString("status"))
+    }
+
+    fun googleConnect(serverAuthCode: String): String =
+        JSONObject(ok("POST", "/google/connect", JSONObject().put("server_auth_code", serverAuthCode))).getString("email")
+
+    fun googleDisconnect(id: Long) {
+        ok("DELETE", "/google/accounts/$id")
+    }
+
+    fun courses(): List<Course> = JSONArray(ok("GET", "/google/courses")).objects().map {
+        Course(
+            id = it.getString("id"),
+            name = it.getString("name"),
+            section = it.str("section"),
+            accountId = it.getLong("account_id"),
+            accountEmail = it.getString("account_email"),
+            sourceId = if (it.isNull("source_id")) null else it.getLong("source_id"),
+        )
+    }
+
+    fun addCourse(course: Course): Source = JSONObject(
+        ok(
+            "POST", "/classroom/courses",
+            JSONObject().put("course_id", course.id).put("account_id", course.accountId).put("name", course.name),
+        ),
+    ).toSource()
+
+    // ---------- plumbing ----------
+
+    private fun ok(method: String, path: String, body: JSONObject? = null): String {
+        val result = request(method, path, body)
+        if (result.code !in 200..299) {
+            val detail = runCatching { JSONObject(result.body).optString("detail") }.getOrNull()
+            throw ServerException(result.code, detail?.ifBlank { null } ?: "HTTP ${result.code}")
+        }
+        return result.body
+    }
+
+    private fun request(method: String, path: String, body: JSONObject?): HttpResult {
+        val requestBody = body?.toString()?.toRequestBody(JSON)
+        val request = Request.Builder()
+            .url(baseUrl + path)
+            .header("X-API-Key", token)
+            .header("Accept", "application/json")
+            .method(method, requestBody)
+            .build()
+        http.newCall(request).execute().use { response ->
+            return HttpResult(response.code, response.body?.string().orEmpty())
+        }
+    }
+
+    companion object {
+        private val JSON = "application/json; charset=utf-8".toMediaType()
+        private val http = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+
+        /** Null when the server URL or token is not set yet. */
+        fun fromSettings(context: Context): ServerClient? {
+            val settings = Settings(context)
+            if (settings.serverUrl.isBlank() || settings.apiToken.isBlank()) return null
+            return ServerClient(settings.serverUrl, settings.apiToken)
+        }
+    }
+}
+
+/** Human-readable error for the UI. */
+fun Throwable.describe(): String = when (this) {
+    is ServerException -> when (code) {
+        401 -> "Server rejected the API token (check Settings)"
+        404 -> "Not available on the server yet: update it with ./update.sh"
+        else -> "Server error: $message"
+    }
+    is IOException -> "Server unreachable: ${message ?: "no connection"} (is Tailscale on?)"
+    else -> message ?: toString()
+}
+
+// ---------- JSON helpers ----------
+
+private fun JSONArray.objects(): List<JSONObject> = (0 until length()).map { getJSONObject(it) }
+
+private fun JSONObject.str(key: String): String? = if (isNull(key)) null else optString(key).ifBlank { null }
+
+private fun JSONObject.toSource() = Source(
+    id = getLong("id"),
+    kind = getString("kind"),
+    externalRef = getString("external_ref"),
+    name = getString("name"),
+    enabled = getBoolean("enabled"),
+    interestProfile = optString("interest_profile"),
+    lastRunAt = str("last_run_at"),
+    lastStatus = str("last_status"),
+)
+
+private fun JSONObject.toItem() = Item(
+    id = getLong("id"),
+    author = str("author"),
+    body = getString("body"),
+    url = str("url"),
+    publishedAt = str("published_at"),
+    collectedAt = str("collected_at"),
+    triage = optJSONObject("triage")?.let {
+        Triage(it.optBoolean("relevant"), it.optDouble("confidence", 0.0), it.optString("category"), it.optString("reason"))
+    },
+    extraction = optJSONObject("extraction")?.let { e ->
+        Extraction(
+            title = e.optString("title"),
+            category = e.optString("category"),
+            summary = e.optString("summary"),
+            postedBy = e.str("posted_by"),
+            deadline = e.str("deadline"),
+            keyPoints = e.optJSONArray("key_points")?.let { arr -> (0 until arr.length()).map { arr.getString(it) } }.orEmpty(),
+            links = e.optJSONArray("links")?.objects()?.map { Link(it.optString("url"), it.optString("description")) }.orEmpty(),
+            actionRequired = e.optBoolean("action_required"),
+        )
+    },
+    links = optJSONArray("links")?.objects()?.map { l ->
+        val summary = l.optJSONObject("summary")
+        ExploredLink(
+            url = l.getString("url"),
+            depth = l.optInt("depth", 1),
+            status = l.optString("status"),
+            title = l.str("title"),
+            summary = summary?.str("summary"),
+            keyPoints = summary?.optJSONArray("key_points")?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty(),
+            relevant = summary?.optBoolean("relevant") ?: false,
+            parentUrl = l.str("parent_url"),
+        )
+    }.orEmpty(),
+    related = optJSONArray("related")?.objects()?.map { r ->
+        RelatedItem(
+            itemId = r.getLong("item_id"),
+            sourceId = r.getLong("source_id"),
+            sourceName = r.getString("source_name"),
+            relation = r.getString("relation"),
+            explanation = r.str("explanation"),
+            direction = r.optString("direction"),
+            title = r.str("title"),
+        )
+    }.orEmpty(),
+)
+
+private fun JSONObject.toSettings() = AgentSettings(
+    notifications = optBoolean("notifications", true),
+    linkExploration = optBoolean("link_exploration", true),
+    maxLinkDepth = optInt("max_link_depth", 1),
+    maxLinksPerItem = optInt("max_links_per_item", 3),
+    allowedDomains = optJSONArray("allowed_domains")?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty(),
+    matching = optBoolean("matching", true),
+    classroomPollMinutes = optInt("classroom_poll_minutes", 15),
+)
+
+private fun CapturedMessage.toIngestJson(): JSONObject = JSONObject().apply {
+    put("source_kind", sourceKind)
+    put("source_ref", conversation)
+    put("source_name", conversation)
+    put("external_id", dedupKey)
+    put("author", sender ?: JSONObject.NULL)
+    put("published_at", Instant.ofEpochMilli(postedAt).toString())
+    put("body", text)
+    put(
+        "metadata",
+        JSONObject().apply {
+            put("package", packageName)
+            put("is_group", isGroup)
+            put("captured_via", "android_notification")
+        },
+    )
+}

@@ -1,0 +1,102 @@
+name: aggregator
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: aggregator
+      POSTGRES_USER: aggregator
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aggregator -d aggregator"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # Puts the API on your private Tailscale network, so the phone can reach it
+  # from anywhere without opening router ports.
+  tailscale:
+    image: tailscale/tailscale:stable
+    restart: unless-stopped
+    hostname: ${TS_HOSTNAME:-aggregator}
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: ${TS_USERSPACE:-false}
+    volumes:
+      - ts-state:/var/lib/tailscale
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    ports:
+      # Local access from the server itself (curl http://127.0.0.1:8000/health).
+      - "127.0.0.1:8000:8000"
+
+  api:
+    build: .
+    image: aggregator-app:latest
+    restart: unless-stopped
+    network_mode: service:tailscale
+    environment:
+      DATABASE_URL: postgresql://aggregator:${POSTGRES_PASSWORD}@db:5432/aggregator
+      APP_API_TOKEN: ${APP_API_TOKEN:?set APP_API_TOKEN in .env}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+    volumes:
+      - ./secrets:/run/app-secrets:ro
+      - app-data:/data
+    depends_on:
+      db:
+        condition: service_healthy
+      tailscale:
+        condition: service_started
+
+  worker:
+    image: aggregator-app:latest
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker"]
+    environment:
+      DATABASE_URL: postgresql://aggregator:${POSTGRES_PASSWORD}@db:5432/aggregator
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:?set CLAUDE_CODE_OAUTH_TOKEN in .env}
+      TRIAGE_MODEL: ${TRIAGE_MODEL:-haiku}
+      EXTRACT_MODEL: ${EXTRACT_MODEL:-sonnet}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+    volumes:
+      - ./secrets:/run/app-secrets:ro
+      - app-data:/data
+    depends_on:
+      db:
+        condition: service_healthy
+      api:
+        condition: service_started
+
+  # Daily database dump, keeps 14 days / 4 weeks / 6 months in ./backups.
+  backup:
+    image: prodrigestivill/postgres-backup-local:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_DB: aggregator
+      POSTGRES_USER: aggregator
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      SCHEDULE: "@daily"
+      BACKUP_KEEP_DAYS: 14
+      BACKUP_KEEP_WEEKS: 4
+      BACKUP_KEEP_MONTHS: 6
+    volumes:
+      - ./backups:/backups
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  db-data:
+  ts-state:
+  app-data:   # encryption key for Google tokens + downloaded embedding model

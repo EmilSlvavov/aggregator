@@ -1,0 +1,8 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+psycopg[binary,pool]==3.2.3
+requests==2.34.2
+google-auth==2.63.2
+cryptography==51.0.0
+beautifulsoup4==4.15.0
+fastembed==0.9.1

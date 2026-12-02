@@ -1,0 +1,395 @@
+"""Background worker with two lanes.
+
+AI lane (one job at a time, Claude via your Pro subscription): analyse items, explore links,
+match facts across sources, send push notifications.
+I/O lane (fast, no AI): Classroom syncs, Gmail trigger checks, and the scheduler that queues them.
+
+When the subscription's usage limit is hit, AI jobs wait and resume after the window resets.
+"""
+
+import logging
+import os
+import signal
+import threading
+import time
+
+from psycopg.types.json import Jsonb
+
+from . import analysis, config, db, links, store
+from .claude_runner import ClaudeRateLimited
+
+log = logging.getLogger("worker")
+
+TRIAGE_MODEL = os.environ.get("TRIAGE_MODEL", "haiku")
+EXTRACT_MODEL = os.environ.get("EXTRACT_MODEL", "sonnet")
+RELEVANCE_THRESHOLD = float(os.environ.get("RELEVANCE_THRESHOLD", "0.5"))
+MATCH_MIN_SIMILARITY = float(os.environ.get("MATCH_MIN_SIMILARITY", "0.6"))
+RATE_LIMIT_PAUSE_MIN = int(os.environ.get("RATE_LIMIT_PAUSE_MINUTES", "30"))
+MAX_ATTEMPTS = 5
+IDLE_SLEEP_SECONDS = 3
+SCHEDULER_INTERVAL = 30
+
+AI_KINDS = ["analyze_item", "explore_link"]
+IO_KINDS = ["sync_classroom", "poll_gmail"]
+
+_stop = threading.Event()
+
+
+class PermanentError(RuntimeError):
+    """Retrying won't help (e.g. Google access revoked)."""
+
+
+# ---------- queue ----------
+
+def claim_job(kinds: list[str]) -> dict | None:
+    with db.pool().connection() as conn:
+        job = conn.execute(
+            """UPDATE jobs SET status = 'running', updated_at = now()
+                WHERE id = (SELECT id FROM jobs
+                             WHERE status = 'queued' AND run_after <= now() AND kind = ANY(%s)
+                             ORDER BY id
+                             FOR UPDATE SKIP LOCKED
+                             LIMIT 1)
+            RETURNING *""",
+            (kinds,),
+        ).fetchone()
+        conn.commit()
+        return job
+
+
+def finish(job_id: int, status: str, error: str | None = None, *, delay_min: int = 0, attempt: bool = False) -> None:
+    with db.pool().connection() as conn:
+        conn.execute(
+            """UPDATE jobs SET status = %s, last_error = %s, updated_at = now(),
+                              attempts = attempts + %s,
+                              run_after = now() + make_interval(mins => %s)
+                WHERE id = %s""",
+            (status, error, 1 if attempt else 0, delay_min, job_id),
+        )
+        conn.commit()
+
+
+def store_analysis(item_id: int, stage: str, model: str, result: dict) -> None:
+    with db.pool().connection() as conn:
+        conn.execute(
+            "INSERT INTO analyses (raw_item_id, stage, model, prompt_version, result) VALUES (%s, %s, %s, %s, %s)",
+            (item_id, stage, model, analysis.PROMPT_VERSION, Jsonb(result)),
+        )
+        conn.commit()
+
+
+def latest_facts(item_id: int) -> dict | None:
+    with db.pool().connection() as conn:
+        row = conn.execute(
+            "SELECT result FROM analyses WHERE raw_item_id = %s AND stage = 'extract' ORDER BY created_at DESC LIMIT 1",
+            (item_id,),
+        ).fetchone()
+    return row["result"] if row else None
+
+
+def load_item(item_id: int) -> tuple[dict | None, dict | None]:
+    with db.pool().connection() as conn:
+        item = conn.execute("SELECT * FROM raw_items WHERE id = %s", (item_id,)).fetchone()
+        source = conn.execute("SELECT * FROM sources WHERE id = %s", (item["source_id"],)).fetchone() if item else None
+    return item, source
+
+
+# ---------- AI lane ----------
+
+def analyze_item(raw_item_id: int) -> None:
+    item, source = load_item(raw_item_id)
+    if item is None or source is None or not source["enabled"]:
+        return
+    settings = store.get_settings()
+
+    verdict = analysis.triage(source, item, TRIAGE_MODEL)
+    store_analysis(raw_item_id, "triage", TRIAGE_MODEL, verdict)
+    log.info("item %s triage: relevant=%s (%s) %s", raw_item_id, verdict["relevant"],
+             verdict["confidence"], verdict["category"])
+
+    if verdict["relevant"] and verdict["confidence"] >= RELEVANCE_THRESHOLD:
+        facts = analysis.extract(source, item, EXTRACT_MODEL)
+        store_analysis(raw_item_id, "extract", EXTRACT_MODEL, facts)
+        log.info("item %s extracted: %s", raw_item_id, facts["title"])
+
+        relations = []
+        if settings["matching"]:
+            try:
+                relations = match_item(item, source, facts)
+            except ClaudeRateLimited:
+                raise
+            except Exception:  # matching is a bonus; never lose the item over it
+                log.exception("matching failed for item %s", raw_item_id)
+
+        if settings["notifications"]:
+            try:
+                notify(item, source, facts, relations)
+            except Exception:
+                log.exception("push notification failed for item %s", raw_item_id)
+
+        if settings["link_exploration"] and settings["max_link_depth"] >= 1:
+            queue_links(item, facts, settings)
+
+    store.set_source_status(source["id"], "ok")
+
+
+def queue_links(item: dict, facts: dict, settings: dict) -> None:
+    urls = [link["url"] for link in facts.get("links", [])]
+    urls += (item.get("metadata") or {}).get("links", [])
+    urls += links.find_urls(item["body"])
+    unique = list(dict.fromkeys(u.strip() for u in urls if u and u.startswith(("http://", "https://"))))
+    with db.pool().connection() as conn:
+        for url in unique[: int(settings["max_links_per_item"])]:
+            row = conn.execute(
+                """INSERT INTO linked_resources (raw_item_id, url, depth) VALUES (%s, %s, 1)
+                   ON CONFLICT (raw_item_id, url) DO NOTHING RETURNING id""",
+                (item["id"], url),
+            ).fetchone()
+            if row:
+                store.enqueue("explore_link", {"resource_id": row["id"]}, conn=conn)
+        conn.commit()
+
+
+def explore_link(resource_id: int) -> None:
+    with db.pool().connection() as conn:
+        res = conn.execute("SELECT * FROM linked_resources WHERE id = %s", (resource_id,)).fetchone()
+    if res is None:
+        return
+    item, source = load_item(res["raw_item_id"])
+    if item is None or source is None or not source["enabled"]:
+        return
+    settings = store.get_settings()
+    fetched = links.fetch(res["url"], settings["allowed_domains"])
+    if fetched.status != "ok" or not fetched.content.strip():
+        with db.pool().connection() as conn:
+            conn.execute(
+                "UPDATE linked_resources SET kind = %s, status = %s, title = %s, fetched_at = now() WHERE id = %s",
+                (fetched.kind, fetched.status if fetched.status != "ok" else "empty page", fetched.title, resource_id),
+            )
+            conn.commit()
+        log.info("link %s not explored: %s", res["url"], fetched.status)
+        return
+
+    summary = analysis.explore_link(source, item, latest_facts(item["id"]), res["url"], fetched.title,
+                                    fetched.content, EXTRACT_MODEL)
+    with db.pool().connection() as conn:
+        conn.execute(
+            """UPDATE linked_resources SET kind = %s, status = 'ok', title = %s, content = %s,
+                      summary = %s, fetched_at = now() WHERE id = %s""",
+            (fetched.kind, summary.get("title") or fetched.title, fetched.content, Jsonb(summary), resource_id),
+        )
+        if summary["relevant"] and res["depth"] < int(settings["max_link_depth"]):
+            for follow in summary.get("follow_links", [])[: int(settings["max_links_per_item"])]:
+                url = follow.get("url", "")
+                if not url.startswith(("http://", "https://")):
+                    continue
+                row = conn.execute(
+                    """INSERT INTO linked_resources (raw_item_id, parent_id, url, depth) VALUES (%s, %s, %s, %s)
+                       ON CONFLICT (raw_item_id, url) DO NOTHING RETURNING id""",
+                    (item["id"], resource_id, url, res["depth"] + 1),
+                ).fetchone()
+                if row:
+                    store.enqueue("explore_link", {"resource_id": row["id"]}, conn=conn)
+        conn.commit()
+    log.info("link %s explored (relevant=%s)", res["url"], summary["relevant"])
+
+
+def match_item(item: dict, source: dict, facts: dict) -> list[dict]:
+    """Embed the new fact, find similar recent facts from any source, confirm with the AI."""
+    from . import embeddings
+
+    text = " ".join(filter(None, [facts.get("title"), facts.get("summary"), facts.get("deadline"),
+                                  " ".join(facts.get("key_points", []))]))
+    vector = embeddings.to_pgvector(embeddings.embed(text))
+    with db.pool().connection() as conn:
+        conn.execute(
+            """INSERT INTO item_embeddings (raw_item_id, embedding) VALUES (%s, %s::vector)
+               ON CONFLICT (raw_item_id) DO UPDATE SET embedding = EXCLUDED.embedding""",
+            (item["id"], vector),
+        )
+        candidates = conn.execute(
+            """SELECT e.raw_item_id, 1 - (e.embedding <=> %s::vector) AS similarity, s.name AS source_name
+                 FROM item_embeddings e
+                 JOIN raw_items r ON r.id = e.raw_item_id
+                 JOIN sources s ON s.id = r.source_id
+                WHERE e.raw_item_id <> %s AND r.collected_at > now() - interval '60 days'
+                ORDER BY e.embedding <=> %s::vector
+                LIMIT 3""",
+            (vector, item["id"], vector),
+        ).fetchall()
+        conn.commit()
+
+    relations = []
+    for cand in candidates:
+        if cand["similarity"] < MATCH_MIN_SIMILARITY:
+            continue
+        old_facts = latest_facts(cand["raw_item_id"])
+        if not old_facts:
+            continue
+        verdict = analysis.compare(facts, source["name"], old_facts, cand["source_name"], TRIAGE_MODEL)
+        if verdict["relation"] == "different":
+            continue
+        with db.pool().connection() as conn:
+            conn.execute(
+                """INSERT INTO item_links (item_id, other_item_id, relation, explanation) VALUES (%s, %s, %s, %s)
+                   ON CONFLICT (item_id, other_item_id) DO UPDATE
+                   SET relation = EXCLUDED.relation, explanation = EXCLUDED.explanation""",
+                (item["id"], cand["raw_item_id"], verdict["relation"], verdict["explanation"]),
+            )
+            conn.commit()
+        relations.append({"other_item_id": cand["raw_item_id"], **verdict})
+        log.info("item %s %s item %s: %s", item["id"], verdict["relation"], cand["raw_item_id"], verdict["explanation"])
+    return relations
+
+
+def notify(item: dict, source: dict, facts: dict, relations: list[dict]) -> None:
+    if not config.fcm_enabled():
+        return
+    same_ids = [r["other_item_id"] for r in relations if r["relation"] == "same"]
+    if same_ids:
+        with db.pool().connection() as conn:
+            already = conn.execute(
+                "SELECT 1 FROM raw_items WHERE id = ANY(%s) AND notified_at IS NOT NULL LIMIT 1", (same_ids,),
+            ).fetchone()
+        if already:
+            log.info("item %s: same fact already notified, no push", item["id"])
+            return
+    is_update = any(r["relation"] == "update" for r in relations)
+    title = ("Update: " if is_update else "New: ") + facts["title"]
+    parts = [source["name"], facts["category"].replace("_", " ")]
+    if facts.get("deadline"):
+        parts.append(f"due {facts['deadline']}")
+    body = " · ".join(p for p in parts if p)
+    from . import fcm
+
+    sent = fcm.send_to_all(title, body, {"source_id": str(source["id"]), "item_id": str(item["id"])})
+    with db.pool().connection() as conn:
+        conn.execute("UPDATE raw_items SET notified_at = now() WHERE id = %s", (item["id"],))
+        conn.commit()
+    log.info("item %s: push sent to %s device(s)", item["id"], sent)
+
+
+# ---------- I/O lane ----------
+
+def sync_classroom(source_id: int) -> None:
+    from . import google_api
+
+    try:
+        stored = google_api.sync_course(source_id)
+    except google_api.GoogleAuthError as exc:
+        raise PermanentError(str(exc)) from exc
+    log.info("classroom source %s synced: %s new", source_id, stored)
+
+
+def poll_gmail(account_id: int) -> None:
+    from . import google_api
+
+    try:
+        triggered = google_api.poll_gmail(account_id)
+    except google_api.GoogleAuthError as exc:
+        raise PermanentError(str(exc)) from exc
+    if triggered:
+        for source_id in google_api.classroom_sources_for(account_id):
+            store.enqueue("sync_classroom", {"source_id": source_id}, unique=True)
+        log.info("Classroom email for account %s: syncing its courses now", account_id)
+
+
+_last_sync: dict[int, float] = {}
+
+
+def scheduler_tick() -> None:
+    settings = store.get_settings()
+    now = time.time()
+    with db.pool().connection() as conn:
+        courses = conn.execute("SELECT id FROM sources WHERE kind = 'classroom' AND enabled").fetchall()
+        accounts = conn.execute(
+            """SELECT id FROM google_accounts
+                WHERE status = 'ok'
+                  AND (last_polled_at IS NULL OR last_polled_at < now() - make_interval(secs => %s))""",
+            (int(settings["gmail_poll_seconds"]),),
+        ).fetchall() if config.google_enabled() else []
+    for c in courses:
+        if now - _last_sync.get(c["id"], 0) >= int(settings["classroom_poll_minutes"]) * 60:
+            _last_sync[c["id"]] = now
+            store.enqueue("sync_classroom", {"source_id": c["id"]}, unique=True)
+    for a in accounts:
+        store.enqueue("poll_gmail", {"account_id": a["id"]}, unique=True)
+
+
+HANDLERS = {
+    "analyze_item": lambda p: analyze_item(p["raw_item_id"]),
+    "explore_link": lambda p: explore_link(p["resource_id"]),
+    "sync_classroom": lambda p: sync_classroom(p["source_id"]),
+    "poll_gmail": lambda p: poll_gmail(p["account_id"]),
+}
+
+
+def run_job(job: dict) -> None:
+    handler = HANDLERS.get(job["kind"])
+    if handler is None:
+        finish(job["id"], "failed", f"unknown job kind {job['kind']}")
+        return
+    try:
+        handler(job["payload"])
+    except ClaudeRateLimited as exc:
+        log.warning("usage limit reached; pausing job %s for %s min", job["id"], RATE_LIMIT_PAUSE_MIN)
+        finish(job["id"], "queued", str(exc), delay_min=RATE_LIMIT_PAUSE_MIN)
+        return
+    except PermanentError as exc:
+        log.warning("job %s failed permanently: %s", job["id"], exc)
+        finish(job["id"], "failed", str(exc)[:2000], attempt=True)
+        return
+    except Exception as exc:  # noqa: BLE001 - any other failure is retried with backoff
+        attempts = job["attempts"] + 1
+        log.exception("job %s (%s) failed (attempt %s)", job["id"], job["kind"], attempts)
+        if attempts >= MAX_ATTEMPTS:
+            finish(job["id"], "failed", str(exc)[:2000], attempt=True)
+        else:
+            finish(job["id"], "queued", str(exc)[:2000], delay_min=2 ** attempts, attempt=True)
+        return
+    finish(job["id"], "done")
+
+
+def lane(name: str, kinds: list[str], with_scheduler: bool) -> None:
+    log.info("%s lane started", name)
+    next_tick = 0.0
+    while not _stop.is_set():
+        try:
+            if with_scheduler and time.time() >= next_tick:
+                next_tick = time.time() + SCHEDULER_INTERVAL
+                scheduler_tick()
+            job = claim_job(kinds)
+            if job is None:
+                _stop.wait(IDLE_SLEEP_SECONDS)
+                continue
+            run_job(job)
+        except Exception:  # keep the lane alive through database hiccups
+            log.exception("%s lane error", name)
+            _stop.wait(10)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    signal.signal(signal.SIGTERM, lambda *_: _stop.set())
+    signal.signal(signal.SIGINT, lambda *_: _stop.set())
+    db.init_schema()
+    with db.pool().connection() as conn:  # jobs left 'running' by a restart go back to the queue
+        conn.execute("UPDATE jobs SET status = 'queued' WHERE status = 'running'")
+        conn.commit()
+    log.info("worker started (triage=%s, extract=%s, google=%s, push=%s)",
+             TRIAGE_MODEL, EXTRACT_MODEL, config.google_enabled(), config.fcm_enabled())
+    threads = [
+        threading.Thread(target=lane, args=("ai", AI_KINDS, False), daemon=True),
+        threading.Thread(target=lane, args=("io", IO_KINDS, True), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    while not _stop.is_set():
+        _stop.wait(1)
+    log.info("stopping; waiting for current jobs")
+    for t in threads:
+        t.join(timeout=60)
+
+
+if __name__ == "__main__":
+    main()
