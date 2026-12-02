@@ -8,7 +8,7 @@ import json
 
 from .claude_runner import run_structured
 
-PROMPT_VERSION = "2026-12-02.2"
+PROMPT_VERSION = "2026-12-03.1"
 
 CATEGORIES = [
     "assignment", "exam", "schedule_change", "announcement",
@@ -99,7 +99,10 @@ LINK_SCHEMA = {
         "key_points": {"type": "array", "items": {"type": "string"}},
         "follow_links": {
             "type": "array",
-            "description": "At most 3 links ON THIS PAGE worth opening next (instructions, docs, deadlines). Empty if none.",
+            "description": "At most 3 links ON THIS PAGE worth opening next (instructions, docs, deadlines). "
+                           "For a GitHub repository or folder, this includes files/folders listed on the page "
+                           "(templates, assignment specs, instructions, course-work folders), using the URL "
+                           "pattern the page gives. Skip source code unless the task is about it. Empty if none.",
             "items": {
                 "type": "object",
                 "properties": {"url": {"type": "string"}, "reason": {"type": "string"}},

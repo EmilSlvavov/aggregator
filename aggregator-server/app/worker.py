@@ -28,6 +28,7 @@ RATE_LIMIT_PAUSE_MIN = int(os.environ.get("RATE_LIMIT_PAUSE_MINUTES", "30"))
 MAX_ATTEMPTS = 5
 IDLE_SLEEP_SECONDS = 3
 SCHEDULER_INTERVAL = 30
+MAX_RESOURCES_PER_ITEM_FACTOR = 3  # at most 3 x "links per item" pages/files explored per item
 
 AI_KINDS = ["analyze_item", "explore_link"]
 IO_KINDS = ["sync_classroom", "poll_gmail"]
@@ -178,17 +179,28 @@ def explore_link(resource_id: int) -> None:
                       summary = %s, fetched_at = now() WHERE id = %s""",
             (fetched.kind, summary.get("title") or fetched.title, fetched.content, Jsonb(summary), resource_id),
         )
-        if summary["relevant"] and res["depth"] < int(settings["max_link_depth"]):
+        if summary["relevant"]:
+            max_depth = int(settings["max_link_depth"])
+            per_item_cap = MAX_RESOURCES_PER_ITEM_FACTOR * int(settings["max_links_per_item"])
+            existing = conn.execute(
+                "SELECT count(*) AS n FROM linked_resources WHERE raw_item_id = %s", (item["id"],)
+            ).fetchone()["n"]
             for follow in summary.get("follow_links", [])[: int(settings["max_links_per_item"])]:
-                url = follow.get("url", "")
-                if not url.startswith(("http://", "https://")):
+                url = follow.get("url", "").strip()
+                if not url.startswith(("http://", "https://")) or existing >= per_item_cap:
+                    continue
+                # Opening a file or folder of the same GitHub repo stays at the same depth:
+                # it's the same resource, not a new hop away from the original post.
+                depth = res["depth"] if links.same_repo(url, res["url"]) else res["depth"] + 1
+                if depth > max_depth:
                     continue
                 row = conn.execute(
                     """INSERT INTO linked_resources (raw_item_id, parent_id, url, depth) VALUES (%s, %s, %s, %s)
                        ON CONFLICT (raw_item_id, url) DO NOTHING RETURNING id""",
-                    (item["id"], resource_id, url, res["depth"] + 1),
+                    (item["id"], resource_id, url, depth),
                 ).fetchone()
                 if row:
+                    existing += 1
                     store.enqueue("explore_link", {"resource_id": row["id"]}, conn=conn)
         conn.commit()
     log.info("link %s explored (relevant=%s)", res["url"], summary["relevant"])

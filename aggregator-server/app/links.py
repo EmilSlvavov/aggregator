@@ -134,43 +134,130 @@ def _robots_allowed(url: str) -> bool:
         return True
 
 
-_GITHUB_RE = re.compile(r"^https?://(?:www\.)?github\.com/([\w.-]+)/([\w.-]+?)(?:\.git)?(?:/.*)?$", re.IGNORECASE)
+@dataclass
+class GitHubRef:
+    owner: str
+    repo: str
+    kind: str          # 'repo' | 'file' | 'dir'
+    ref: str | None    # branch / tag / commit; None = default branch
+    path: str
+
+
+_GH_RE = re.compile(
+    r"^https?://(?:www\.)?github\.com/([\w.-]+)/([\w.-]+?)(?:\.git)?"
+    r"(?:/(blob|tree|raw)/([^/?#]+)(?:/([^?#]*))?)?/?(?:[?#].*)?$",
+    re.IGNORECASE,
+)
+_GH_RAW_RE = re.compile(r"^https?://raw\.githubusercontent\.com/([\w.-]+)/([\w.-]+)/([^/]+)/([^?#]+)", re.IGNORECASE)
+_BINARY_EXT = re.compile(r"\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|tar|jar|exe|dll|so|class|mp4|mp3|wav|docx?|xlsx?|pptx?)$", re.I)
+
+
+def parse_github(url: str) -> GitHubRef | None:
+    """Recognise repo, file (blob/raw) and folder (tree) links. Other GitHub pages return None."""
+    m = _GH_RAW_RE.match(url)
+    if m:
+        return GitHubRef(m.group(1), m.group(2), "file", m.group(3), m.group(4).strip("/"))
+    m = _GH_RE.match(url)
+    if not m:
+        return None
+    owner, repo, mode, ref, path = m.groups()
+    if repo.lower() in {"issues", "pulls", "settings", "orgs"}:
+        return None
+    if not mode:
+        return GitHubRef(owner, repo, "repo", None, "")
+    path = (path or "").strip("/")
+    if mode.lower() == "tree":
+        return GitHubRef(owner, repo, "dir" if path else "repo", ref, path)
+    return GitHubRef(owner, repo, "file", ref, path)
+
+
+def same_repo(a: str, b: str) -> bool:
+    ga, gb = parse_github(a), parse_github(b)
+    return bool(ga and gb and ga.owner.lower() == gb.owner.lower() and ga.repo.lower() == gb.repo.lower())
+
+
+def _gh_headers(raw: bool = False) -> dict:
+    headers = {"Accept": "application/vnd.github.raw" if raw else "application/vnd.github+json", "User-Agent": USER_AGENT}
+    if config.GITHUB_TOKEN:
+        headers["Authorization"] = f"Bearer {config.GITHUB_TOKEN}"
+    return headers
+
+
+def _gh_status_error(url: str, resp: requests.Response, what: str) -> Fetched | None:
+    if resp.status_code == 404:
+        return Fetched(url, "github", f"{what} not found or private")
+    if resp.status_code in (403, 429):
+        return Fetched(url, "github", "GitHub rate limit reached (add GITHUB_TOKEN)")
+    if resp.status_code >= 400:
+        return Fetched(url, "github", f"GitHub error {resp.status_code}")
+    return None
+
+
+def _gh_file_text(g: GitHubRef, ref: str, path: str, limit: int) -> str | None:
+    """Raw text of one file, or None if missing/binary."""
+    if _BINARY_EXT.search(path):
+        return None
+    resp = _get(f"https://raw.githubusercontent.com/{g.owner}/{g.repo}/{ref}/{path}")
+    if resp.status_code != 200:
+        resp.close()
+        return None
+    data = _read_limited(resp)
+    if b"\x00" in data[:2048]:
+        return None
+    return data.decode("utf-8", errors="replace")[:limit]
 
 
 def _github(url: str) -> Fetched | None:
-    m = _GITHUB_RE.match(url)
-    if not m:
+    g = parse_github(url)
+    if g is None:
         return None
-    owner, repo = m.group(1), m.group(2)
-    api = f"https://api.github.com/repos/{owner}/{repo}"
-    headers = {"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT}
-    if config.GITHUB_TOKEN:
-        headers["Authorization"] = f"Bearer {config.GITHUB_TOKEN}"
-    info = requests.get(api, headers=headers, timeout=TIMEOUT)
-    if info.status_code == 404:
-        return Fetched(url, "github", "repository not found or private")
-    if info.status_code == 403:
-        return Fetched(url, "github", "GitHub rate limit reached (add GITHUB_TOKEN)")
-    info.raise_for_status()
+    api = f"https://api.github.com/repos/{g.owner}/{g.repo}"
+    info = requests.get(api, headers=_gh_headers(), timeout=TIMEOUT)
+    if (err := _gh_status_error(url, info, "repository")):
+        return err
     meta = info.json()
-    parts = [f"Repository: {meta.get('full_name')}", f"Description: {meta.get('description') or '-'}",
-             f"Default branch: {meta.get('default_branch')}", f"Last push: {meta.get('pushed_at')}"]
+    ref = g.ref or meta.get("default_branch") or "main"
+    blob = f"https://github.com/{g.owner}/{g.repo}/blob/{ref}/"
+    tree = f"https://github.com/{g.owner}/{g.repo}/tree/{ref}/"
 
-    readme = requests.get(f"{api}/readme", headers={**headers, "Accept": "application/vnd.github.raw"}, timeout=TIMEOUT)
-    if readme.status_code == 200:
-        parts.append("README:\n" + readme.text[:20_000])
+    if g.kind == "file":
+        text = _gh_file_text(g, ref, g.path, MAX_TEXT_CHARS)
+        if text is None:
+            return Fetched(url, "github", "file not found, private or not a text file")
+        return Fetched(url, "github", "ok", title=f"{meta.get('full_name')}: {g.path}",
+                       content=f"File {g.path} in {meta.get('full_name')} ({ref}):\n\n{text}")
 
-    contents = requests.get(f"{api}/contents", headers=headers, timeout=TIMEOUT)
-    if contents.status_code == 200 and isinstance(contents.json(), list):
-        entries = contents.json()
-        parts.append("Top-level files: " + ", ".join(
-            f"{e['name']}{'/' if e['type'] == 'dir' else ''}" for e in entries[:80]))
-        docs = [e for e in entries if e["type"] == "file"
-                and re.search(r"\.(md|txt)$", e["name"], re.I) and not e["name"].lower().startswith("readme")][:3]
+    if g.kind == "dir":
+        listing = requests.get(f"{api}/contents/{g.path}", params={"ref": ref}, headers=_gh_headers(), timeout=TIMEOUT)
+        if (err := _gh_status_error(url, listing, "folder")):
+            return err
+        entries = listing.json() if isinstance(listing.json(), list) else []
+        parts = [f"Folder {g.path} in {meta.get('full_name')} ({ref})", "Contents (open with these URLs):"]
+        parts += [f"- {e['name']}{'/' if e['type'] == 'dir' else ''}: "
+                  f"{(tree if e['type'] == 'dir' else blob) + e['path']}" for e in entries[:150]]
+        docs = sorted((e for e in entries if e["type"] == "file" and re.search(r"\.(md|txt)$", e["name"], re.I)),
+                      key=lambda e: not e["name"].lower().startswith("readme"))[:4]
         for doc in docs:
-            raw = requests.get(doc["download_url"], headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT)
-            if raw.status_code == 200:
-                parts.append(f"{doc['name']}:\n{raw.text[:6_000]}")
+            text = _gh_file_text(g, ref, doc["path"], 8_000)
+            if text:
+                parts.append(f"\n{doc['path']}:\n{text}")
+        return Fetched(url, "github", "ok", title=f"{meta.get('full_name')}: {g.path}/",
+                       content="\n".join(parts)[:MAX_TEXT_CHARS])
+
+    # Whole repository: description, README, and a map of every file so the AI can open what matters.
+    parts = [f"Repository: {meta.get('full_name')}", f"Description: {meta.get('description') or '-'}",
+             f"Default branch: {ref}", f"Last push: {meta.get('pushed_at')}"]
+    readme = requests.get(f"{api}/readme", headers=_gh_headers(raw=True), timeout=TIMEOUT)
+    if readme.status_code == 200:
+        parts.append("README:\n" + readme.text[:15_000])
+    tree_resp = requests.get(f"{api}/git/trees/{ref}", params={"recursive": "1"}, headers=_gh_headers(), timeout=TIMEOUT)
+    if tree_resp.status_code == 200:
+        files = [t["path"] for t in tree_resp.json().get("tree", []) if t.get("type") == "blob"]
+        shown = files[:400]
+        parts.append(
+            f"All files ({len(files)}{', first 400 shown' if len(files) > 400 else ''}). "
+            f"Open any file as {blob}<path> and any folder as {tree}<folder>:\n" + "\n".join(shown)
+        )
     return Fetched(url, "github", "ok", title=meta.get("full_name"), content="\n\n".join(parts)[:MAX_TEXT_CHARS])
 
 
