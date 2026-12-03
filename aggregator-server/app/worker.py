@@ -101,7 +101,7 @@ def latest_facts(item_id: int) -> dict | None:
 
 def load_item(item_id: int) -> tuple[dict | None, dict | None]:
     with db.pool().connection() as conn:
-        item = conn.execute("SELECT * FROM raw_items WHERE id = %s", (item_id,)).fetchone()
+        item = conn.execute("SELECT * FROM raw_items WHERE id = %s AND deleted_at IS NULL", (item_id,)).fetchone()
         source = conn.execute("SELECT * FROM sources WHERE id = %s", (item["source_id"],)).fetchone() if item else None
     return item, source
 
@@ -128,7 +128,7 @@ def conversation_context(item: dict, source: dict) -> list[dict]:
                  LEFT JOIN LATERAL (SELECT result FROM analyses
                                      WHERE raw_item_id = r.id AND stage = 'extract' AND created_at >= t.created_at
                                      ORDER BY created_at DESC LIMIT 1) e ON TRUE
-                WHERE r.source_id = %(source)s AND r.id <> %(id)s
+                WHERE r.source_id = %(source)s AND r.id <> %(id)s AND r.deleted_at IS NULL
                   AND (COALESCE(r.published_at, r.collected_at), r.id) < (%(at)s, %(id)s)
                   AND COALESCE(r.published_at, r.collected_at) > %(at)s - make_interval(hours => %(hours)s)
                 ORDER BY COALESCE(r.published_at, r.collected_at) DESC, r.id DESC
@@ -288,7 +288,7 @@ def match_item(item: dict, source: dict, facts: dict) -> list[dict]:
                  FROM item_embeddings e
                  JOIN raw_items r ON r.id = e.raw_item_id
                  JOIN sources s ON s.id = r.source_id
-                WHERE e.raw_item_id <> %s AND r.collected_at > now() - interval '60 days'
+                WHERE e.raw_item_id <> %s AND r.deleted_at IS NULL AND r.collected_at > now() - interval '60 days'
                 ORDER BY e.embedding <=> %s::vector
                 LIMIT 3""",
             (vector, item["id"], vector),
@@ -364,7 +364,10 @@ def flush_notifications() -> None:
                 """SELECT n.*, s.name AS source_name,
                           extract(epoch FROM now() - n.created_at) AS age
                      FROM notifications n LEFT JOIN sources s ON s.id = n.source_id
-                    WHERE n.sent_at IS NULL AND n.backlog = %s ORDER BY n.id""",
+                     LEFT JOIN raw_items r ON r.id = n.raw_item_id
+                    WHERE n.sent_at IS NULL AND n.backlog = %s
+                      AND r.deleted_at IS NULL  -- deleted (maybe undone shortly): don't push
+                    ORDER BY n.id""",
                 (backlog,),
             ).fetchall()
         if not rows:
@@ -547,8 +550,12 @@ def scheduler_tick() -> None:
     for site in sites:
         store.enqueue("sync_website", {"source_id": site["id"]}, unique=True)
     flush_notifications()
+    purged = store.purge_deleted()
+    if purged:
+        log.info("purged %s deleted item(s)", purged)
     if int(now) % 3600 < SCHEDULER_INTERVAL:  # about once an hour
         usage.prune()
+        store.prune_tombstones()
 
 
 HANDLERS = {

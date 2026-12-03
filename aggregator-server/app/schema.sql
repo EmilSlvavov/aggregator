@@ -153,3 +153,19 @@ CREATE TABLE IF NOT EXISTS ai_usage (
     ok                  BOOLEAN NOT NULL DEFAULT TRUE
 );
 CREATE INDEX IF NOT EXISTS ai_usage_time ON ai_usage (created_at);
+
+-- v0.4.2: deleting items. A deleted item is hidden at once and purged about a minute later
+-- (so Undo works); a small tombstone remembers it so a re-sync of a course or website, or a
+-- chat notification that re-posts older messages, doesn't bring it back.
+ALTER TABLE raw_items ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS raw_items_deleted ON raw_items (deleted_at) WHERE deleted_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS deleted_items (
+    source_id     BIGINT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    external_id   TEXT NOT NULL,
+    content_hash  TEXT NOT NULL,
+    author        TEXT,
+    item_at       TIMESTAMPTZ,                  -- when the item was sent/published
+    deleted_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (source_id, external_id)
+);
+CREATE INDEX IF NOT EXISTS deleted_items_hash ON deleted_items (source_id, content_hash);

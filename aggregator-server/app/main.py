@@ -354,7 +354,7 @@ def reanalyze_source(source_id: int, hours: int = 24) -> dict:
     with db.pool().connection() as conn:
         rows = conn.execute(
             """SELECT id FROM raw_items
-                WHERE source_id = %s
+                WHERE source_id = %s AND deleted_at IS NULL
                   AND COALESCE(published_at, collected_at) > now() - make_interval(hours => %s)
                 ORDER BY COALESCE(published_at, collected_at), id""",
             (source_id, hours),
@@ -430,12 +430,38 @@ def source_items(source_id: int, limit: int = 50, relevant_only: bool = False) -
                                      WHERE raw_item_id = r.id AND stage = 'extract'
                                        AND created_at >= t.created_at
                                      ORDER BY created_at DESC LIMIT 1) e ON TRUE
-                WHERE r.source_id = %s
+                WHERE r.source_id = %s AND r.deleted_at IS NULL
                   AND (NOT %s OR (t.result->>'relevant')::boolean)
                 ORDER BY COALESCE(r.published_at, r.collected_at) DESC
                 LIMIT %s""",
             (source_id, relevant_only, min(max(limit, 1), 500)),
         ).fetchall()
+
+
+# ---------- deleting items ----------
+
+class ItemIds(BaseModel):
+    ids: list[int] = Field(max_length=100_000)
+
+
+@app.post("/items/delete", dependencies=auth)
+def delete_items(body: ItemIds) -> dict:
+    """Delete items (and their summaries, explored links, matches). Undo with /items/restore
+    within about a minute; after that they are gone and won't be collected again."""
+    return {"ids": store.delete_items(body.ids), "undo_seconds": store.DELETE_GRACE_SECONDS}
+
+
+@app.post("/items/restore", dependencies=auth)
+def restore_items(body: ItemIds) -> dict:
+    return {"restored": store.restore_items(body.ids)}
+
+
+@app.post("/items/clear", dependencies=auth)
+def clear_items(source_id: int | None = None) -> dict:
+    """Delete every item of one source (?source_id=) or of all sources. Sources and settings stay."""
+    if source_id is not None and store.get_source(source_id) is None:
+        raise HTTPException(404, "source not found")
+    return {"ids": store.clear_items(source_id), "undo_seconds": store.DELETE_GRACE_SECONDS}
 
 
 # ---------- Google Classroom ----------

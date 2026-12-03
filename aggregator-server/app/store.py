@@ -88,6 +88,22 @@ def store_item(
     """
     digest = content_hash(body)
     with db.pool().connection() as conn:
+        # deleted by the user earlier: don't bring it back (same id, or for chats the same
+        # message re-posted by a notification; for courses the same text)
+        gone = conn.execute(
+            """SELECT 1 FROM deleted_items
+                WHERE source_id = %(s)s
+                  AND (external_id = %(x)s
+                       OR (content_hash = %(h)s
+                           AND (%(classroom)s
+                                OR (author IS NOT DISTINCT FROM %(a)s
+                                    AND abs(extract(epoch FROM item_at - COALESCE(%(p)s::timestamptz, now()))) < 60))))
+                LIMIT 1""",
+            {"s": source["id"], "x": external_id, "h": digest, "classroom": source["kind"] == "classroom",
+             "a": author, "p": published_at},
+        ).fetchone()
+        if gone:
+            return "deleted", None
         if source["kind"] == "classroom":
             # an edited post gets a new external id; same text means nothing new to analyse
             dup = conn.execute(
@@ -128,10 +144,84 @@ def known_external_ids(source_id: int, external_ids: list[str]) -> set[str]:
         return set()
     with db.pool().connection() as conn:
         rows = conn.execute(
-            "SELECT external_id FROM raw_items WHERE source_id = %s AND external_id = ANY(%s)",
-            (source_id, external_ids),
+            """SELECT external_id FROM raw_items WHERE source_id = %(s)s AND external_id = ANY(%(ids)s)
+               UNION SELECT external_id FROM deleted_items WHERE source_id = %(s)s AND external_id = ANY(%(ids)s)""",
+            {"s": source_id, "ids": external_ids},
         ).fetchall()
     return {r["external_id"] for r in rows}
+
+
+# ---------- deleting items (with a short undo window) ----------
+
+DELETE_GRACE_SECONDS = 60  # deleted items can be restored this long, then they are purged
+
+
+def delete_items(ids: list[int]) -> list[int]:
+    """Hide items now; purge_deleted() removes them for good after the grace period."""
+    if not ids:
+        return []
+    with db.pool().connection() as conn:
+        rows = conn.execute(
+            "UPDATE raw_items SET deleted_at = now() WHERE id = ANY(%s) AND deleted_at IS NULL RETURNING id",
+            (ids,),
+        ).fetchall()
+        conn.commit()
+    return [r["id"] for r in rows]
+
+
+def clear_items(source_id: int | None) -> list[int]:
+    """Delete every item of one source, or of all sources (None)."""
+    with db.pool().connection() as conn:
+        rows = conn.execute(
+            """UPDATE raw_items SET deleted_at = now()
+                WHERE deleted_at IS NULL AND (%(s)s::bigint IS NULL OR source_id = %(s)s)
+                RETURNING id""",
+            {"s": source_id},
+        ).fetchall()
+        conn.commit()
+    return [r["id"] for r in rows]
+
+
+def restore_items(ids: list[int]) -> int:
+    """Undo a delete that hasn't been purged yet. Items whose analysis was skipped meanwhile are re-queued."""
+    if not ids:
+        return 0
+    with db.pool().connection() as conn:
+        rows = conn.execute(
+            """UPDATE raw_items r SET deleted_at = NULL
+                WHERE id = ANY(%s) AND deleted_at IS NOT NULL
+                RETURNING id, metadata,
+                          EXISTS (SELECT 1 FROM analyses a WHERE a.raw_item_id = r.id) AS analysed""",
+            (ids,),
+        ).fetchall()
+        for r in rows:
+            if not r["analysed"] and not (r["metadata"] or {}).get("prefiltered"):
+                enqueue("analyze_item", {"raw_item_id": r["id"]}, unique=True, conn=conn)
+        conn.commit()
+    return len(rows)
+
+
+def purge_deleted(grace_seconds: int = DELETE_GRACE_SECONDS) -> int:
+    """Remove deleted items for good (with their analyses, links, matches, embeddings) and keep a tombstone."""
+    with db.pool().connection() as conn:
+        rows = conn.execute(
+            """WITH gone AS (
+                 DELETE FROM raw_items WHERE deleted_at < now() - make_interval(secs => %s)
+                 RETURNING source_id, external_id, content_hash, author, COALESCE(published_at, collected_at) AS item_at)
+               INSERT INTO deleted_items (source_id, external_id, content_hash, author, item_at)
+               SELECT source_id, external_id, content_hash, author, item_at FROM gone
+               ON CONFLICT (source_id, external_id) DO UPDATE SET deleted_at = now()
+               RETURNING 1""",
+            (grace_seconds,),
+        ).fetchall()
+        conn.commit()
+    return len(rows)
+
+
+def prune_tombstones(keep_days: int = 365) -> None:
+    with db.pool().connection() as conn:
+        conn.execute("DELETE FROM deleted_items WHERE deleted_at < now() - make_interval(days => %s)", (keep_days,))
+        conn.commit()
 
 
 def update_source_config(source_id: int, changes: dict) -> None:

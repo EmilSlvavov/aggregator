@@ -131,6 +131,18 @@ once on first use). Check with `free -h`; 4 GB+ total is recommended.
 arrive as one summary ("5 new items"). Imports and posts older than 3 days become a single
 "Imported N older items" push once the import has been quiet for 10 minutes.
 
+## Deleting items (v0.4.2)
+
+- **Swipe** an item (summary or raw message) left or right to delete it; **Undo** shows for a few seconds.
+- **Hold** an item to start selecting: tap more, or **All**, then **Delete** (or **Copy** the text).
+- **Clear all** in a source's top bar deletes everything collected from that source; **Settings → Collected
+  data → Delete all collected items** does it for all sources. Sources and settings stay.
+
+A deleted item disappears at once and is purged from the database about a minute later (with its
+summaries, explored links, matches and pending push). A tiny tombstone (source, id, text hash) keeps it from
+being collected again by the next Classroom or website check, or by a chat notification that re-posts older
+messages. Tombstones are pruned after a year.
+
 ## How the pieces fit
 
 ```

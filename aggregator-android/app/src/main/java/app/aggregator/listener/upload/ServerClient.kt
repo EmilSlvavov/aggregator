@@ -159,6 +159,17 @@ class ServerClient(private val baseUrl: String, private val token: String) {
         JSONArray(ok("GET", "/sources/$sourceId/items?relevant_only=$relevantOnly&limit=$limit"))
             .objects().map { it.toItem() }
 
+    /** Deletes items (summary, raw message, explored links). They can be restored for about a minute. */
+    fun deleteItems(ids: Collection<Long>): List<Long> =
+        JSONObject(ok("POST", "/items/delete", JSONObject().put("ids", JSONArray(ids.toList())))).longs("ids")
+
+    fun restoreItems(ids: Collection<Long>): Int =
+        JSONObject(ok("POST", "/items/restore", JSONObject().put("ids", JSONArray(ids.toList())))).optInt("restored")
+
+    /** Deletes every item of one source, or of all sources when [sourceId] is null. Returns the ids (for undo). */
+    fun clearItems(sourceId: Long?): List<Long> =
+        JSONObject(ok("POST", "/items/clear" + (sourceId?.let { "?source_id=$it" } ?: ""), JSONObject())).longs("ids")
+
     /** Job counts by status, e.g. {"queued": 2, "done": 40}. */
     fun jobStats(): Map<String, Int> =
         JSONArray(ok("GET", "/jobs/stats")).objects().associate { it.getString("status") to it.getInt("n") }
@@ -346,6 +357,9 @@ fun Throwable.describe(): String = when (this) {
 // ---------- JSON helpers ----------
 
 private fun JSONArray.objects(): List<JSONObject> = (0 until length()).map { getJSONObject(it) }
+
+private fun JSONObject.longs(key: String): List<Long> =
+    optJSONArray(key)?.let { a -> (0 until a.length()).map { a.getLong(it) } }.orEmpty()
 
 private fun JSONObject.str(key: String): String? = if (isNull(key)) null else optString(key).ifBlank { null }
 
