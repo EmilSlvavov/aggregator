@@ -236,8 +236,9 @@ def sync_course(source_id: int, full: bool = False) -> int:
         ("coursework", "courseWork", "courseWork"),
         ("material", "courseWorkMaterials", "courseWorkMaterial"),
     ]
-    found = stored = too_old = 0
+    found = stored = too_old = graded = 0
     errors: list[str] = []
+    works: dict[str, dict] = {}
     try:
         for kind, path, key in endpoints:
             page, pages = None, 0
@@ -257,6 +258,8 @@ def sync_course(source_id: int, full: bool = False) -> int:
                     if obj.get("state") not in (None, "PUBLISHED"):
                         continue
                     found += 1
+                    if kind == "coursework":
+                        works[obj["id"]] = obj
                     updated = _parse_time(obj.get("updateTime")) or _parse_time(obj.get("creationTime"))
                     if since and updated and updated < since:
                         too_old += 1
@@ -275,7 +278,14 @@ def sync_course(source_id: int, full: bool = False) -> int:
                 page, pages = data.get("nextPageToken"), pages + 1
                 if not page or pages >= MAX_PAGES:
                     break
+        try:
+            graded = sync_grades(source, account_id, course_id, works, since)
+        except RuntimeError as exc:
+            log.warning("course %s submissions: %s", course_id, exc)
+            errors.append("grades: no access")
         summary = f"synced: {found} posts, {stored} new"
+        if graded:
+            summary += f", {graded} new grade(s)"
         if too_old:
             summary += f", {too_old} older than {backfill_days} days skipped"
         if errors:
@@ -289,6 +299,75 @@ def sync_course(source_id: int, full: bool = False) -> int:
         store.set_source_status(source_id, f"sync error: {str(exc)[:120]}")
         raise
     return stored
+
+
+def _grade_time(sub: dict):
+    """When the grade was given (latest grade/return event), else the submission's update time."""
+    times = []
+    for h in sub.get("submissionHistory", []):
+        if "gradeHistory" in h:
+            times.append(_parse_time(h["gradeHistory"].get("gradeTimestamp")))
+        elif h.get("stateHistory", {}).get("state") == "RETURNED":
+            times.append(_parse_time(h["stateHistory"].get("stateTimestamp")))
+    times = [t for t in times if t]
+    return max(times) if times else _parse_time(sub.get("updateTime"))
+
+
+def _num(x) -> str:
+    return f"{x:g}" if isinstance(x, (int, float)) else str(x)
+
+
+def sync_grades(source: dict, account_id: int, course_id: str, works: dict[str, dict], since) -> int:
+    """Your own submissions: store an item when work is graded or returned (a changed grade = new item)."""
+    stored, page, pages = 0, None, 0
+    while True:
+        params = {"pageSize": 50}
+        if page:
+            params["pageToken"] = page
+        data = _get(account_id, f"{CLASSROOM}/courses/{course_id}/courseWork/-/studentSubmissions", params)
+        for sub in data.get("studentSubmissions", []):
+            grade = sub.get("assignedGrade")
+            if grade is None and sub.get("state") != "RETURNED":
+                continue
+            when = _grade_time(sub)
+            if since and when and when < since:
+                continue
+            work = works.get(sub.get("courseWorkId"), {})
+            title = work.get("title") or "an assignment"
+            max_points = work.get("maxPoints")
+            score = (f"{_num(grade)}/{_num(max_points)}" if grade is not None and max_points else
+                     _num(grade) if grade is not None else None)
+            lines = [f"Graded: {title}" if score else f"Returned: {title}",
+                     f"Score: {score}" if score else "Returned by the teacher (no grade given)",
+                     f"Course: {source['name']}"]
+            if sub.get("late"):
+                lines.append("Submitted late")
+            status, _ = store.store_item(
+                source,
+                external_id=f"grade:{sub['id']}:{grade}:{sub.get('state')}",
+                body="\n".join(lines),
+                published_at=when,
+                url=sub.get("alternateLink") or work.get("alternateLink"),
+                metadata={"classroom_type": "grade", "assignment": title, "score": score,
+                          "course_work_id": sub.get("courseWorkId"), "late": bool(sub.get("late"))},
+            )
+            stored += status == "queued"
+        page, pages = data.get("nextPageToken"), pages + 1
+        if not page or pages >= MAX_PAGES:
+            break
+    return stored
+
+
+def grade_facts(source: dict, item: dict) -> dict:
+    """Facts for a grade item, built without the AI (it is already structured)."""
+    meta = item.get("metadata") or {}
+    title = (f"Graded: {meta.get('assignment')} – {meta['score']}" if meta.get("score")
+             else f"Returned: {meta.get('assignment')}")
+    summary = (f"Your work \"{meta.get('assignment')}\" in {source['name']} was "
+               + (f"graded {meta['score']}." if meta.get("score") else "returned by the teacher without a grade.")
+               + (" It was submitted late." if meta.get("late") else ""))
+    return {"title": title, "category": "assignment", "summary": summary, "posted_by": None, "deadline": None,
+            "key_points": [], "links": [], "action_required": False}
 
 
 # ---------- Gmail trigger ----------

@@ -144,6 +144,9 @@ def analyze_item(raw_item_id: int) -> None:
     if item is None or source is None or not source["enabled"]:
         return
     settings = store.get_settings()
+    if (item.get("metadata") or {}).get("classroom_type") == "grade":
+        analyze_grade(item, source, settings)
+        return
     context = conversation_context(item, source)
 
     verdict = analysis.triage(source, item, TRIAGE_MODEL, context)
@@ -176,6 +179,21 @@ def analyze_item(raw_item_id: int) -> None:
 
     if source["kind"] not in ("classroom", "website"):  # those keep their sync summary as status
         store.set_source_status(source["id"], "ok")
+
+
+def analyze_grade(item: dict, source: dict, settings: dict) -> None:
+    """Grades are structured already: no AI call, always relevant, always worth a push."""
+    from . import google_api
+
+    store_analysis(item["id"], "triage", "rule", {"relevant": True, "category": "assignment", "confidence": 1.0,
+                                                   "reason": "Your work was graded or returned."})
+    facts = google_api.grade_facts(source, item)
+    store_analysis(item["id"], "extract", "rule", facts)
+    if settings["notifications"] and item["notified_at"] is None:
+        try:
+            notify(item, source, facts, [])
+        except Exception:
+            log.exception("push notification failed for item %s", item["id"])
 
 
 def queue_links(item: dict, facts: dict, settings: dict) -> None:
@@ -312,7 +330,8 @@ def notify(item: dict, source: dict, facts: dict, relations: list[dict]) -> None
             log.info("item %s: same fact already notified, no push", item["id"])
             return
     is_update = any(r["relation"] == "update" for r in relations)
-    title = ("Update: " if is_update else "New: ") + facts["title"]
+    prefix = "" if facts["title"].startswith(("Graded:", "Returned:")) else ("Update: " if is_update else "New: ")
+    title = prefix + facts["title"]
     parts = [source["name"], facts["category"].replace("_", " ")]
     if facts.get("deadline"):
         parts.append(f"due {facts['deadline']}")
