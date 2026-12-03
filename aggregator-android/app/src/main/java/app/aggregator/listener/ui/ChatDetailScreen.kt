@@ -142,6 +142,22 @@ fun ChatDetailScreen(initial: Source, onBack: () -> Unit) {
                         } else {
                             null
                         },
+                        onRecheck = {
+                            val client = ServerClient.fromSettings(context)
+                            if (client != null) {
+                                scope.launch {
+                                    error = try {
+                                        val n = withContext(Dispatchers.IO) { client.reanalyze(source.id, 24) }
+                                        if (n == 0) "Nothing from the last 24 hours to re-check."
+                                        else "Re-checking $n item(s) from the last 24 hours. Tap Refresh in a few minutes."
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        e.describe()
+                                    }
+                                }
+                            }
+                        },
                     )
                 }
                 item {
@@ -226,6 +242,7 @@ private fun SettingsCard(
     onEditInterests: () -> Unit,
     onDelete: () -> Unit,
     onSync: ((full: Boolean) -> Unit)?,
+    onRecheck: () -> Unit,
 ) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -245,8 +262,9 @@ private fun SettingsCard(
                 OutlinedButton(onClick = onEditInterests) { Text("Edit interests") }
                 if (onSync != null) OutlinedButton(onClick = { onSync(false) }) { Text("Check now") }
             }
-            if (onSync != null) {
-                OutlinedButton(onClick = { onSync(true) }) { Text("Import everything") }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (onSync != null) OutlinedButton(onClick = { onSync(true) }) { Text("Import everything") }
+                if (source.enabled) OutlinedButton(onClick = onRecheck) { Text("Re-check 24 h") }
             }
             source.lastStatus?.let {
                 Text(

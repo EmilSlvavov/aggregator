@@ -97,19 +97,51 @@ def load_item(item_id: int) -> tuple[dict | None, dict | None]:
 
 # ---------- AI lane ----------
 
+CONTEXT_MESSAGES = int(os.environ.get("CHAT_CONTEXT_MESSAGES", "12"))
+CONTEXT_HOURS = int(os.environ.get("CHAT_CONTEXT_HOURS", "12"))
+
+
+def conversation_context(item: dict, source: dict) -> list[dict]:
+    """The chat messages just before this one (oldest first), with their latest verdicts, so a
+    short reply can be judged as the answer to an earlier question."""
+    if source["kind"] == "classroom":
+        return []
+    with db.pool().connection() as conn:
+        rows = conn.execute(
+            """SELECT r.author, COALESCE(r.published_at, r.collected_at) AS at, left(r.body, 600) AS body,
+                      (t.result->>'relevant')::boolean AS relevant, e.result->>'title' AS title
+                 FROM raw_items r
+                 LEFT JOIN LATERAL (SELECT result, created_at FROM analyses
+                                     WHERE raw_item_id = r.id AND stage = 'triage'
+                                     ORDER BY created_at DESC LIMIT 1) t ON TRUE
+                 LEFT JOIN LATERAL (SELECT result FROM analyses
+                                     WHERE raw_item_id = r.id AND stage = 'extract' AND created_at >= t.created_at
+                                     ORDER BY created_at DESC LIMIT 1) e ON TRUE
+                WHERE r.source_id = %(source)s AND r.id <> %(id)s
+                  AND (COALESCE(r.published_at, r.collected_at), r.id) < (%(at)s, %(id)s)
+                  AND COALESCE(r.published_at, r.collected_at) > %(at)s - make_interval(hours => %(hours)s)
+                ORDER BY COALESCE(r.published_at, r.collected_at) DESC, r.id DESC
+                LIMIT %(n)s""",
+            {"source": source["id"], "id": item["id"], "at": item["published_at"] or item["collected_at"],
+             "hours": CONTEXT_HOURS, "n": CONTEXT_MESSAGES},
+        ).fetchall()
+    return list(reversed(rows))
+
+
 def analyze_item(raw_item_id: int) -> None:
     item, source = load_item(raw_item_id)
     if item is None or source is None or not source["enabled"]:
         return
     settings = store.get_settings()
+    context = conversation_context(item, source)
 
-    verdict = analysis.triage(source, item, TRIAGE_MODEL)
+    verdict = analysis.triage(source, item, TRIAGE_MODEL, context)
     store_analysis(raw_item_id, "triage", TRIAGE_MODEL, verdict)
     log.info("item %s triage: relevant=%s (%s) %s", raw_item_id, verdict["relevant"],
              verdict["confidence"], verdict["category"])
 
     if verdict["relevant"] and verdict["confidence"] >= RELEVANCE_THRESHOLD:
-        facts = analysis.extract(source, item, EXTRACT_MODEL)
+        facts = analysis.extract(source, item, EXTRACT_MODEL, context)
         store_analysis(raw_item_id, "extract", EXTRACT_MODEL, facts)
         log.info("item %s extracted: %s", raw_item_id, facts["title"])
 
@@ -122,7 +154,7 @@ def analyze_item(raw_item_id: int) -> None:
             except Exception:  # matching is a bonus; never lose the item over it
                 log.exception("matching failed for item %s", raw_item_id)
 
-        if settings["notifications"]:
+        if settings["notifications"] and item["notified_at"] is None:  # a re-check never pushes twice
             try:
                 notify(item, source, facts, relations)
             except Exception:

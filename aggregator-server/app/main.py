@@ -225,6 +225,29 @@ def sync_source(source_id: int, full: bool = False) -> dict:
     return {"status": "queued"}
 
 
+@app.post("/sources/{source_id}/reanalyze", dependencies=auth, status_code=202)
+def reanalyze_source(source_id: int, hours: int = 24) -> dict:
+    """Run the AI again over this source's recent items (oldest first, so replies see the
+    new verdicts of the questions before them). Already-notified items don't push again."""
+    source = store.get_source(source_id)
+    if source is None:
+        raise HTTPException(404, "source not found")
+    if not source["enabled"]:
+        raise HTTPException(400, "turn the source on first")
+    hours = min(max(hours, 1), 24 * 30)
+    with db.pool().connection() as conn:
+        rows = conn.execute(
+            """SELECT id FROM raw_items
+                WHERE source_id = %s
+                  AND COALESCE(published_at, collected_at) > now() - make_interval(hours => %s)
+                ORDER BY COALESCE(published_at, collected_at), id""",
+            (source_id, hours),
+        ).fetchall()
+        queued = sum(store.enqueue("analyze_item", {"raw_item_id": r["id"]}, unique=True, conn=conn) for r in rows)
+        conn.commit()
+    return {"status": "queued", "items": queued}
+
+
 @app.post("/ingest", dependencies=auth, status_code=202)
 def ingest(item: IngestIn) -> dict:
     """Receives one collected item (e.g. a Messenger notification from the phone).
@@ -283,11 +306,13 @@ def source_items(source_id: int, limit: int = 50, relevant_only: bool = False) -
                           JOIN sources s2 ON s2.id = o.source_id
                          WHERE il.item_id = r.id OR il.other_item_id = r.id), '[]'::json) AS related
                  FROM raw_items r
-                 LEFT JOIN LATERAL (SELECT result FROM analyses
+                 LEFT JOIN LATERAL (SELECT result, created_at FROM analyses
                                      WHERE raw_item_id = r.id AND stage = 'triage'
                                      ORDER BY created_at DESC LIMIT 1) t ON TRUE
+                 -- only the extraction from the latest run (a re-check can turn an item irrelevant)
                  LEFT JOIN LATERAL (SELECT result FROM analyses
                                      WHERE raw_item_id = r.id AND stage = 'extract'
+                                       AND created_at >= t.created_at
                                      ORDER BY created_at DESC LIMIT 1) e ON TRUE
                 WHERE r.source_id = %s
                   AND (NOT %s OR (t.result->>'relevant')::boolean)

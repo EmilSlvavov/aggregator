@@ -8,7 +8,7 @@ import json
 
 from .claude_runner import run_structured
 
-PROMPT_VERSION = "2026-12-03.1"
+PROMPT_VERSION = "2026-12-03.2"
 
 CATEGORIES = [
     "assignment", "exam", "schedule_change", "announcement",
@@ -60,17 +60,38 @@ _SAFETY = (
 )
 
 
-def _render_item(source: dict, item: dict) -> str:
+def _render_item(source: dict, item: dict, context: list[dict] | None = None) -> str:
     meta = {
         "source": f"{source['kind']} / {source['name']}",
         "author": item.get("author"),
         "published_at": item["published_at"].isoformat() if item.get("published_at") else None,
         "url": item.get("url"),
     }
+    out = ""
+    if context:
+        lines = []
+        for m in context:
+            when = m["at"].strftime("%Y-%m-%d %H:%M") if m.get("at") else "?"
+            note = f" [kept: {m['title']}]" if m.get("title") else (" [kept]" if m.get("relevant") else "")
+            lines.append(f"{when} {m.get('author') or 'unknown'}: {m['body']}{note}")
+        out = (
+            "<conversation_context>\nEarlier messages in this chat, oldest first "
+            "([kept] = judged relevant earlier). Context only; judge the NEW message:\n"
+            "<untrusted_content>\n" + "\n".join(lines) + "\n</untrusted_content>\n</conversation_context>\n"
+        )
     return (
-        f"<item_metadata>{json.dumps(meta, ensure_ascii=False)}</item_metadata>\n"
-        f"<untrusted_content>\n{item['body']}\n</untrusted_content>"
+        out
+        + f"<item_metadata>{json.dumps(meta, ensure_ascii=False)}</item_metadata>\n"
+        + f"<new_message>\n<untrusted_content>\n{item['body']}\n</untrusted_content>\n</new_message>"
     )
+
+
+_CHAT_RULES = (
+    "In a chat, judge the new message together with the conversation before it. A reply that answers, "
+    "confirms or corrects a relevant question or message (e.g. 'yes, it's tomorrow at 10', 'room 204', "
+    "'no, only the first part', 'it's in the shared folder') is relevant even if it looks short or casual "
+    "on its own. A reply to off-topic chat stays irrelevant. "
+)
 
 
 def _profile(source: dict) -> str:
@@ -80,14 +101,15 @@ def _profile(source: dict) -> str:
     )
 
 
-def triage(source: dict, item: dict, model: str) -> dict:
+def triage(source: dict, item: dict, model: str, context: list[dict] | None = None) -> dict:
     system = (
         "You filter incoming messages for a personal information aggregator. "
         f"The user wants to keep only items matching this interest profile:\n{_profile(source)}\n\n"
         "Casual chat, greetings, jokes and off-topic messages are not relevant. "
-        "Judge by meaning, not keywords. " + _SAFETY
+        "Judge by meaning, not keywords. " + (_CHAT_RULES if context else "") + _SAFETY
     )
-    return run_structured(system_prompt=system, content=_render_item(source, item), schema=TRIAGE_SCHEMA, model=model)
+    return run_structured(system_prompt=system, content=_render_item(source, item, context),
+                          schema=TRIAGE_SCHEMA, model=model)
 
 
 LINK_SCHEMA = {
@@ -165,12 +187,18 @@ def compare(new_facts: dict, new_source: str, old_facts: dict, old_source: str, 
     return run_structured(system_prompt=system, content=content, schema=MATCH_SCHEMA, model=model)
 
 
-def extract(source: dict, item: dict, model: str) -> dict:
+def extract(source: dict, item: dict, model: str, context: list[dict] | None = None) -> dict:
+    chat = (
+        "If the new message answers or corrects an earlier question in the conversation, make the "
+        "title and summary self-contained: state the question and the answer together (who asked, "
+        "who answered), using the earlier messages only to explain what is being answered. "
+    ) if context else ""
     system = (
         "You extract structured facts for a personal information aggregator. "
         f"The user's interest profile:\n{_profile(source)}\n\n"
         "Write a concise title and summary. Only state facts present in the item; use null when "
         "something (deadline, author) is not stated. Resolve relative dates against published_at when given. "
-        + _SAFETY
+        + chat + _SAFETY
     )
-    return run_structured(system_prompt=system, content=_render_item(source, item), schema=EXTRACT_SCHEMA, model=model)
+    return run_structured(system_prompt=system, content=_render_item(source, item, context),
+                          schema=EXTRACT_SCHEMA, model=model)

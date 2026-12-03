@@ -85,10 +85,24 @@ def store_item(
     """
     digest = content_hash(body)
     with db.pool().connection() as conn:
-        dup = conn.execute(
-            "SELECT id FROM raw_items WHERE source_id = %s AND content_hash = %s LIMIT 1",
-            (source["id"], digest),
-        ).fetchone()
+        if source["kind"] == "classroom":
+            # an edited post gets a new external id; same text means nothing new to analyse
+            dup = conn.execute(
+                "SELECT id FROM raw_items WHERE source_id = %s AND content_hash = %s LIMIT 1",
+                (source["id"], digest),
+            ).fetchone()
+        else:
+            # chats: short replies ("yes", "room 204") repeat over time and are new messages;
+            # only drop the same text from the same sender sent at (about) the same moment,
+            # i.e. the same message re-posted by the notification
+            dup = conn.execute(
+                """SELECT id FROM raw_items
+                    WHERE source_id = %s AND content_hash = %s AND author IS NOT DISTINCT FROM %s
+                      AND abs(extract(epoch FROM COALESCE(published_at, collected_at)
+                                              - COALESCE(%s::timestamptz, now()))) < 60
+                    LIMIT 1""",
+                (source["id"], digest, author, published_at),
+            ).fetchone()
         if dup:
             return "duplicate", dup["id"]
         row = conn.execute(

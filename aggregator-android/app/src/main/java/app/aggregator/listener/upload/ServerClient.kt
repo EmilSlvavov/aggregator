@@ -146,6 +146,10 @@ class ServerClient(private val baseUrl: String, private val token: String) {
     fun syncSource(id: Long, full: Boolean = false): String =
         JSONObject(ok("POST", "/sources/$id/sync?full=$full", JSONObject())).optString("status")
 
+    /** Runs the AI again over the source's items from the last [hours]. Returns how many were queued. */
+    fun reanalyze(id: Long, hours: Int = 24): Int =
+        JSONObject(ok("POST", "/sources/$id/reanalyze?hours=$hours", JSONObject())).optInt("items")
+
     // ---------- optional features ----------
 
     fun appConfig(): AppConfig {
