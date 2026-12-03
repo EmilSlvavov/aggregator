@@ -21,7 +21,9 @@ fi
 
 missing=0
 grep -q '^CLAUDE_CODE_OAUTH_TOKEN=.\+' .env || { echo "!! Set CLAUDE_CODE_OAUTH_TOKEN in .env (see README, step 2)"; missing=1; }
-if ! docker volume inspect aggregator_ts-state >/dev/null 2>&1; then
+instance=$(grep -oP '^INSTANCE_NAME=\K.+' .env || echo aggregator)
+port=$(grep -oP '^LOCAL_PORT=\K.+' .env || echo 8000)
+if ! docker volume inspect "${instance}_ts-state" >/dev/null 2>&1; then
   grep -q '^TS_AUTHKEY=.\+' .env || { echo "!! Set TS_AUTHKEY in .env for the first start (see README, step 3)"; missing=1; }
 fi
 [ "$missing" -eq 0 ] || exit 1
@@ -29,4 +31,4 @@ fi
 mkdir -p backups secrets
 docker compose build
 docker compose up -d
-echo ">> Running. Check with: docker compose ps   and   curl http://127.0.0.1:8000/health"
+echo ">> Running. Check with: docker compose ps   and   curl http://127.0.0.1:${port}/health"

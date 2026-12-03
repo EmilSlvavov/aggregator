@@ -1,4 +1,5 @@
-name: aggregator
+# INSTANCE_NAME lets a second, fully separate copy (another person) run on the same server.
+name: ${INSTANCE_NAME:-aggregator}
 
 services:
   db:
@@ -34,11 +35,11 @@ services:
       - NET_ADMIN
     ports:
       # Local access from the server itself (curl http://127.0.0.1:8000/health).
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${LOCAL_PORT:-8000}:8000"
 
   api:
     build: .
-    image: aggregator-app:latest
+    image: ${INSTANCE_NAME:-aggregator}-app:latest
     restart: unless-stopped
     network_mode: service:tailscale
     environment:
@@ -57,7 +58,7 @@ services:
         condition: service_started
 
   worker:
-    image: aggregator-app:latest
+    image: ${INSTANCE_NAME:-aggregator}-app:latest
     restart: unless-stopped
     command: ["python", "-m", "app.worker"]
     environment:
