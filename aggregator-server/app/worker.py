@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 from psycopg.types.json import Jsonb
 
-from . import analysis, config, db, links, store
+from . import analysis, config, db, links, store, usage
 from .claude_runner import ClaudeRateLimited
 
 log = logging.getLogger("worker")
@@ -143,6 +143,7 @@ def analyze_item(raw_item_id: int) -> None:
     item, source = load_item(raw_item_id)
     if item is None or source is None or not source["enabled"]:
         return
+    usage.set_context(source_id=source["id"], raw_item_id=item["id"])
     settings = store.get_settings()
     if (item.get("metadata") or {}).get("classroom_type") == "grade":
         analyze_grade(item, source, settings)
@@ -221,6 +222,7 @@ def explore_link(resource_id: int) -> None:
     item, source = load_item(res["raw_item_id"])
     if item is None or source is None or not source["enabled"]:
         return
+    usage.set_context(source_id=source["id"], raw_item_id=item["id"])
     settings = store.get_settings()
     fetched = links.fetch(res["url"], settings["allowed_domains"])
     if fetched.status != "ok" or not fetched.content.strip():
@@ -430,6 +432,7 @@ def select_posts(source: dict, posts: list, backfill: bool, *, allow_ai: bool = 
     the ones skipped are stored (title only) so they count as seen. Returns (to_read, skipped)."""
     from . import websites  # noqa: F401  (Post type)
 
+    usage.set_context(source_id=source["id"])
     known = store.known_external_ids(source["id"], [p.external_id for p in posts])
     new = [p for p in posts if p.external_id not in known]
     if not backfill:
@@ -544,6 +547,8 @@ def scheduler_tick() -> None:
     for site in sites:
         store.enqueue("sync_website", {"source_id": site["id"]}, unique=True)
     flush_notifications()
+    if int(now) % 3600 < SCHEDULER_INTERVAL:  # about once an hour
+        usage.prune()
 
 
 HANDLERS = {
@@ -556,6 +561,7 @@ HANDLERS = {
 
 
 def run_job(job: dict) -> None:
+    usage.clear()
     handler = HANDLERS.get(job["kind"])
     if handler is None:
         finish(job["id"], "failed", f"unknown job kind {job['kind']}")

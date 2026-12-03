@@ -136,3 +136,20 @@ CREATE TABLE IF NOT EXISTS notifications (
     sent_at      TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS notifications_pending ON notifications (created_at) WHERE sent_at IS NULL;
+
+-- v0.4.1: usage meter (tokens + API-equivalent cost per Claude call)
+CREATE TABLE IF NOT EXISTS ai_usage (
+    id                  BIGSERIAL PRIMARY KEY,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    source_id           BIGINT REFERENCES sources(id) ON DELETE SET NULL,
+    raw_item_id         BIGINT REFERENCES raw_items(id) ON DELETE SET NULL,
+    purpose             TEXT NOT NULL,
+    model               TEXT NOT NULL,
+    input_tokens        INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens  INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens   INTEGER NOT NULL DEFAULT 0,
+    output_tokens       INTEGER NOT NULL DEFAULT 0,
+    cost_usd            NUMERIC(10, 6) NOT NULL DEFAULT 0,
+    ok                  BOOLEAN NOT NULL DEFAULT TRUE
+);
+CREATE INDEX IF NOT EXISTS ai_usage_time ON ai_usage (created_at);

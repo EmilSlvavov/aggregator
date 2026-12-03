@@ -35,6 +35,19 @@ data class Source(
     val checkedFromPhone: Boolean get() = kind == "website" && mode == "phone"
 }
 
+/** AI usage over the last N days (API-equivalent dollars: how heavily calls count, not a bill). */
+data class UsageRow(val label: String, val calls: Int, val costUsd: Double)
+data class UsageSummary(
+    val days: Int,
+    val calls: Int,
+    val costUsd: Double,
+    val inputTokens: Long,
+    val outputTokens: Long,
+    val bySource: List<UsageRow>,
+    val byPurpose: List<UsageRow>,
+    val byDay: List<UsageRow>,
+)
+
 /** Answer to the news page the phone sent: which posts to open next. */
 data class CaptureList(val ready: Boolean, val reason: String?, val listed: Int, val skipped: Int, val fetch: List<JSONObject>)
 
@@ -157,6 +170,23 @@ class ServerClient(private val baseUrl: String, private val token: String) {
     /** Runs the AI again over the source's items from the last [hours]. Returns how many were queued. */
     fun reanalyze(id: Long, hours: Int = 24): Int =
         JSONObject(ok("POST", "/sources/$id/reanalyze?hours=$hours", JSONObject())).optInt("items")
+
+    fun usage(days: Int = 7): UsageSummary {
+        val json = JSONObject(ok("GET", "/usage?days=$days"))
+        fun rows(key: String, label: String) = json.optJSONArray(key)?.objects().orEmpty().map {
+            UsageRow(it.optString(label).ifBlank { "Other" }, it.optInt("calls"), it.optDouble("cost_usd", 0.0))
+        }
+        return UsageSummary(
+            days = json.optInt("days", days),
+            calls = json.optInt("calls"),
+            costUsd = json.optDouble("cost_usd", 0.0),
+            inputTokens = json.optLong("input_tokens"),
+            outputTokens = json.optLong("output_tokens"),
+            bySource = rows("by_source", "name"),
+            byPurpose = rows("by_purpose", "label"),
+            byDay = rows("by_day", "day"),
+        )
+    }
 
     // ---------- websites ----------
 

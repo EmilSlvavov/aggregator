@@ -26,12 +26,16 @@ class ClaudeRateLimited(ClaudeError):
     """Subscription usage window exhausted; retry later without counting an attempt."""
 
 
+# Set by app.usage: called with (purpose, model, cli_json) after every call that reports usage.
+usage_hook = None
+
+
 def _looks_rate_limited(text: str) -> bool:
     lowered = text.lower()
     return any(marker in lowered for marker in _LIMIT_MARKERS)
 
 
-def run_structured(*, system_prompt: str, content: str, schema: dict, model: str) -> dict:
+def run_structured(*, system_prompt: str, content: str, schema: dict, model: str, purpose: str = "other") -> dict:
     claude = shutil.which("claude")
     if not claude:
         raise ClaudeError("claude CLI not found on PATH")
@@ -69,6 +73,9 @@ def run_structured(*, system_prompt: str, content: str, schema: dict, model: str
         data = json.loads(stdout) if stdout else {}
     except json.JSONDecodeError:
         data = {}
+
+    if usage_hook is not None and isinstance(data, dict) and data.get("usage"):
+        usage_hook(purpose, model, data)
 
     if isinstance(data, dict) and not data.get("is_error") and data.get("structured_output") is not None:
         return data["structured_output"]

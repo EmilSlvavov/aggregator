@@ -10,7 +10,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
-from . import config, db, store, worker
+from . import config, db, store, usage, worker
 
 
 @asynccontextmanager
@@ -113,6 +113,12 @@ _LIMITS = {
     "website_poll_hours": (1, 48),
     "website_backfill_days": (0, 730),
 }
+
+
+@app.get("/usage", dependencies=auth)
+def get_usage(days: int = 7) -> dict:
+    """What the AI cost over the last N days (tokens, API-equivalent $), by source, purpose and day."""
+    return usage.summary(min(max(days, 1), 90))
 
 
 @app.get("/settings", dependencies=auth)

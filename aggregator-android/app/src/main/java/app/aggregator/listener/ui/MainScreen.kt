@@ -96,6 +96,7 @@ fun DeviceScreen() {
             item { ServerCard(pendingCount) }
             item { PushCard() }
             item { AgentSettingsCard() }
+            item { UsageCard() }
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(

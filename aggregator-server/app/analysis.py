@@ -6,6 +6,7 @@ Stage 2 (extract, stronger model): only for relevant items, pull out structured 
 
 import json
 
+from . import usage  # noqa: F401  (registers the usage meter)
 from .claude_runner import run_structured
 
 PROMPT_VERSION = "2026-12-03.3"
@@ -110,7 +111,7 @@ def triage(source: dict, item: dict, model: str, context: list[dict] | None = No
         "Judge by meaning, not keywords. " + (_CHAT_RULES if context else "") + _SAFETY
     )
     return run_structured(system_prompt=system, content=_render_item(source, item, context),
-                          schema=TRIAGE_SCHEMA, model=model)
+                          schema=TRIAGE_SCHEMA, model=model, purpose="triage")
 
 
 LINK_SCHEMA = {
@@ -172,7 +173,7 @@ def explore_link(source: dict, item: dict, facts: dict | None, url: str, page_ti
         + f"\n<page url={json.dumps(url)} title={json.dumps(page_title or '')}>\n<untrusted_page>\n"
         + page_text + "\n</untrusted_page>\n</page>"
     )
-    return run_structured(system_prompt=system, content=content, schema=LINK_SCHEMA, model=model)
+    return run_structured(system_prompt=system, content=content, schema=LINK_SCHEMA, model=model, purpose="explore_link")
 
 
 def compare(new_facts: dict, new_source: str, old_facts: dict, old_source: str, model: str) -> dict:
@@ -185,7 +186,7 @@ def compare(new_facts: dict, new_source: str, old_facts: dict, old_source: str, 
         f"<untrusted_content>\nEARLIER (from {old_source}):\n{json.dumps(old_facts, ensure_ascii=False)}\n"
         f"\nNEW (from {new_source}):\n{json.dumps(new_facts, ensure_ascii=False)}\n</untrusted_content>"
     )
-    return run_structured(system_prompt=system, content=content, schema=MATCH_SCHEMA, model=model)
+    return run_structured(system_prompt=system, content=content, schema=MATCH_SCHEMA, model=model, purpose="compare")
 
 
 def extract(source: dict, item: dict, model: str, context: list[dict] | None = None) -> dict:
@@ -202,7 +203,7 @@ def extract(source: dict, item: dict, model: str, context: list[dict] | None = N
         + chat + _SAFETY
     )
     return run_structured(system_prompt=system, content=_render_item(source, item, context),
-                          schema=EXTRACT_SCHEMA, model=model)
+                          schema=EXTRACT_SCHEMA, model=model, purpose="extract")
 
 
 TITLE_TRIAGE_SCHEMA = {
@@ -239,7 +240,7 @@ def title_triage(source: dict, titles: list[str], model: str, max_keep: int) -> 
     )
     numbered = "\n".join(f"{i}. {t}" for i, t in enumerate(titles))
     result = run_structured(system_prompt=system, content=f"<untrusted_content>\n{numbered}\n</untrusted_content>",
-                            schema=TITLE_TRIAGE_SCHEMA, model=model)
+                            schema=TITLE_TRIAGE_SCHEMA, model=model, purpose="title_triage")
     keep = []
     for entry in result.get("keep", []):
         i = entry.get("n") if isinstance(entry, dict) else None
