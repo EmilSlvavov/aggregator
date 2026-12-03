@@ -6,3 +6,4 @@ google-auth==2.63.2
 cryptography==51.0.0
 beautifulsoup4==4.15.0
 fastembed==0.9.1
+pypdf==6.1.1

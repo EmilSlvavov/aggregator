@@ -36,6 +36,8 @@ def run_structured(*, system_prompt: str, content: str, schema: dict, model: str
     if not claude:
         raise ClaudeError("claude CLI not found on PATH")
     SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
+    # One line: some launchers (e.g. a .cmd wrapper on Windows) cut arguments at the first newline.
+    system_prompt = " ".join(line.strip() for line in system_prompt.splitlines() if line.strip())
 
     cmd = [
         claude,

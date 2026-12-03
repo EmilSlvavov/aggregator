@@ -69,6 +69,7 @@ private fun AppRoot(deepLink: MutableState<Long?>) {
     var tab by rememberSaveable { mutableStateOf(Tab.SOURCES) }
     var openSource by remember { mutableStateOf<Source?>(null) }
     var adding by rememberSaveable { mutableStateOf(false) }
+    var capturing by remember { mutableStateOf<Source?>(null) }
 
     val pendingId = deepLink.value
     LaunchedEffect(pendingId) {
@@ -82,11 +83,19 @@ private fun AppRoot(deepLink: MutableState<Long?>) {
         deepLink.value = null
     }
 
+    val capture = capturing
+    if (capture != null) {
+        BackHandler { capturing = null }
+        Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+            WebCaptureScreen(source = capture, onBack = { capturing = null })
+        }
+        return
+    }
     val source = openSource
     if (source != null) {
         BackHandler { openSource = null }
         Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-            ChatDetailScreen(initial = source, onBack = { openSource = null })
+            ChatDetailScreen(initial = source, onBack = { openSource = null }, onCapture = { capturing = it })
         }
         return
     }

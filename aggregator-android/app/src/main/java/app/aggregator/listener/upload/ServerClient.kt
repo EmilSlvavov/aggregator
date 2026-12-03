@@ -28,7 +28,15 @@ data class Source(
     val interestProfile: String,
     val lastRunAt: String?,
     val lastStatus: String?,
-)
+    /** Websites: "server" (checked automatically) or "phone" (checked from the app's browser). */
+    val mode: String? = null,
+    val captureUrl: String? = null,
+) {
+    val checkedFromPhone: Boolean get() = kind == "website" && mode == "phone"
+}
+
+/** Answer to the news page the phone sent: which posts to open next. */
+data class CaptureList(val ready: Boolean, val reason: String?, val listed: Int, val skipped: Int, val fetch: List<JSONObject>)
 
 data class Triage(val relevant: Boolean, val confidence: Double, val category: String, val reason: String)
 
@@ -150,6 +158,29 @@ class ServerClient(private val baseUrl: String, private val token: String) {
     fun reanalyze(id: Long, hours: Int = 24): Int =
         JSONObject(ok("POST", "/sources/$id/reanalyze?hours=$hours", JSONObject())).optInt("items")
 
+    // ---------- websites ----------
+
+    /** Adds a website to watch. Returns the source and a note (e.g. why it must be checked from the phone). */
+    fun addWebsite(url: String, interests: String): Pair<Source, String?> {
+        val json = JSONObject(ok("POST", "/websites", JSONObject().put("url", url).put("interest_profile", interests)))
+        return json.toSource() to json.str("note")
+    }
+
+    fun captureList(id: Long, url: String, html: String): CaptureList {
+        val json = JSONObject(slow("POST", "/sources/$id/capture/list", JSONObject().put("url", url).put("html", html)))
+        return CaptureList(
+            ready = json.optBoolean("ready"),
+            reason = json.str("reason"),
+            listed = json.optInt("listed"),
+            skipped = json.optInt("skipped"),
+            fetch = json.optJSONArray("fetch")?.objects().orEmpty(),
+        )
+    }
+
+    fun capturePage(id: Long, post: JSONObject, html: String): String =
+        JSONObject(slow("POST", "/sources/$id/capture/page", JSONObject().put("post", post).put("html", html)))
+            .optString("status")
+
     // ---------- optional features ----------
 
     fun appConfig(): AppConfig {
@@ -224,6 +255,23 @@ class ServerClient(private val baseUrl: String, private val token: String) {
         return result.body
     }
 
+    /** Like ok() but allows a long wait (the server may read PDFs or ask the AI first). */
+    private fun slow(method: String, path: String, body: JSONObject): String {
+        val request = Request.Builder()
+            .url(baseUrl + path)
+            .header("X-API-Key", token)
+            .method(method, body.toString().toRequestBody(JSON))
+            .build()
+        slowHttp.newCall(request).execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            if (response.code !in 200..299) {
+                val detail = runCatching { JSONObject(text).optString("detail") }.getOrNull()
+                throw ServerException(response.code, detail?.ifBlank { null } ?: "HTTP ${response.code}")
+            }
+            return text
+        }
+    }
+
     private fun request(method: String, path: String, body: JSONObject?): HttpResult {
         val requestBody = body?.toString()?.toRequestBody(JSON)
         val request = Request.Builder()
@@ -243,6 +291,7 @@ class ServerClient(private val baseUrl: String, private val token: String) {
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .build()
+        private val slowHttp = http.newBuilder().readTimeout(180, TimeUnit.SECONDS).build()
 
         /** Null when the server URL or token is not set yet. */
         fun fromSettings(context: Context): ServerClient? {
@@ -279,6 +328,8 @@ private fun JSONObject.toSource() = Source(
     interestProfile = optString("interest_profile"),
     lastRunAt = str("last_run_at"),
     lastStatus = str("last_status"),
+    mode = optJSONObject("config")?.str("mode"),
+    captureUrl = optJSONObject("config")?.str("capture_url"),
 )
 
 private fun JSONObject.toItem() = Item(

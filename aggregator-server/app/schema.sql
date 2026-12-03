@@ -123,3 +123,16 @@ CREATE TABLE IF NOT EXISTS item_links (
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (item_id, other_item_id)
 );
+
+-- v0.4: notifications are queued and sent in groups (imports become one summary push).
+CREATE TABLE IF NOT EXISTS notifications (
+    id           BIGSERIAL PRIMARY KEY,
+    raw_item_id  BIGINT REFERENCES raw_items(id) ON DELETE CASCADE,
+    source_id    BIGINT REFERENCES sources(id) ON DELETE CASCADE,
+    title        TEXT NOT NULL,
+    body         TEXT NOT NULL,
+    backlog      BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    sent_at      TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS notifications_pending ON notifications (created_at) WHERE sent_at IS NULL;

@@ -14,7 +14,11 @@ fun formatServerTime(iso: String?): String? = iso?.let {
         .getOrDefault(it)
 }
 
-fun kindLabel(kind: String): String = if (kind == "classroom") "Google Classroom" else WatchedApps.label(kind)
+fun kindLabel(kind: String): String = when (kind) {
+    "classroom" -> "Google Classroom"
+    "website" -> "Website"
+    else -> WatchedApps.label(kind)
+}
 
 private val dateOnly = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM)
 private val dateTime = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)

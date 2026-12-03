@@ -112,6 +112,25 @@ once on first use). Check with `free -h`; 4 GB+ total is recommended.
    (Advanced → continue past the unverified warning). Tick your courses → **Add selected**.
 3. **Settings → AI agent**: link depth, links per item, allowed sites, Classroom check interval.
 
+## Websites (v0.4)
+
+**Sources → + Add → Website**: enter an address (e.g. `uni-plovdiv.bg`) and, optionally, what to look for.
+
+- **Checked by the server** when the site allows it: every 3 hours (setting `website_poll_hours`) via
+  its RSS feed / news list. New posts and up to 3 attached PDFs per post are read and go through the AI.
+- **Checked from the phone** when the site blocks automated visitors (e.g. a Cloudflare bot check, as on
+  fmi-plovdiv.org): open the source and tap **Check (opens site)**. The page opens in the app in front of
+  you (if the site shows a box, you tick it), and the app sends the news page and each new post to the server.
+  Nothing tries to get around the site's protection.
+- **First check**: posts from the last `website_backfill_days` (default 120) are pre-filtered by headline
+  in one AI call; the best ≤25 are read in full, the rest are listed as skipped (visible in Raw).
+- Known sites have adapters in `aggregator-server/app/websites.py` (`uni-plovdiv.bg`, `fmi-plovdiv.org`);
+  other sites use a generic one (RSS if advertised, else headline links).
+
+**Notifications are grouped**: up to 3 fresh items are pushed one by one (after a quiet minute); more
+arrive as one summary ("5 new items"). Imports and posts older than 3 days become a single
+"Imported N older items" push once the import has been quiet for 10 minutes.
+
 ## How the pieces fit
 
 ```

@@ -17,6 +17,8 @@ DEFAULT_SETTINGS = {
     "classroom_poll_minutes": 15,
     "classroom_backfill_days": 120,  # how far back to import when a course is added
     "gmail_poll_seconds": 120,
+    "website_poll_hours": 3,
+    "website_backfill_days": 120,
 }
 
 
@@ -78,6 +80,7 @@ def store_item(
     published_at: datetime | None = None,
     url: str | None = None,
     metadata: dict | None = None,
+    analyze: bool = True,
 ) -> tuple[str, int | None]:
     """Store one raw item for an enabled source and queue its analysis.
 
@@ -114,9 +117,27 @@ def store_item(
         ).fetchone()
         if row is None:
             return "duplicate", None
-        enqueue("analyze_item", {"raw_item_id": row["id"]}, conn=conn)
+        if analyze:
+            enqueue("analyze_item", {"raw_item_id": row["id"]}, conn=conn)
         conn.commit()
-        return "queued", row["id"]
+        return ("queued" if analyze else "stored"), row["id"]
+
+
+def known_external_ids(source_id: int, external_ids: list[str]) -> set[str]:
+    if not external_ids:
+        return set()
+    with db.pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT external_id FROM raw_items WHERE source_id = %s AND external_id = ANY(%s)",
+            (source_id, external_ids),
+        ).fetchall()
+    return {r["external_id"] for r in rows}
+
+
+def update_source_config(source_id: int, changes: dict) -> None:
+    with db.pool().connection() as conn:
+        conn.execute("UPDATE sources SET config = config || %s WHERE id = %s", (Jsonb(changes), source_id))
+        conn.commit()
 
 
 def get_source(source_id: int) -> dict | None:

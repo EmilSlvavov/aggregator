@@ -12,6 +12,7 @@ import os
 import signal
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 from psycopg.types.json import Jsonb
 
@@ -31,7 +32,17 @@ SCHEDULER_INTERVAL = 30
 MAX_RESOURCES_PER_ITEM_FACTOR = 3  # at most 3 x "links per item" pages/files explored per item
 
 AI_KINDS = ["analyze_item", "explore_link"]
-IO_KINDS = ["sync_classroom", "poll_gmail"]
+IO_KINDS = ["sync_classroom", "poll_gmail", "sync_website"]
+
+TITLE_FILTER_MIN = 12          # pre-filter older posts by headline when there are more than this
+MAX_BACKFILL_READ = 25         # older posts read in full on a site's first import
+MAX_NEW_PER_SYNC = 20
+BACKLOG_AGE_DAYS = 3           # items older than this are "backlog": grouped into one summary push
+FRESH_QUIET_SECONDS = 60       # send fresh pushes once nothing new arrived for a minute ...
+FRESH_MAX_WAIT_SECONDS = 600   # ... or at the latest after 10 minutes
+BACKLOG_QUIET_SECONDS = 600    # imports: one summary once the import has been quiet for 10 minutes
+BACKLOG_MAX_WAIT_SECONDS = 7200
+MAX_SINGLE_PUSHES = 3          # more fresh items than this at once -> one summary push
 
 _stop = threading.Event()
 
@@ -163,7 +174,8 @@ def analyze_item(raw_item_id: int) -> None:
         if settings["link_exploration"] and settings["max_link_depth"] >= 1:
             queue_links(item, facts, settings)
 
-    store.set_source_status(source["id"], "ok")
+    if source["kind"] not in ("classroom", "website"):  # those keep their sync summary as status
+        store.set_source_status(source["id"], "ok")
 
 
 def queue_links(item: dict, facts: dict, settings: dict) -> None:
@@ -287,6 +299,7 @@ def match_item(item: dict, source: dict, facts: dict) -> list[dict]:
 
 
 def notify(item: dict, source: dict, facts: dict, relations: list[dict]) -> None:
+    """Queue a push. flush_notifications() sends them in groups, so an import is one summary."""
     if not config.fcm_enabled():
         return
     same_ids = [r["other_item_id"] for r in relations if r["relation"] == "same"]
@@ -304,13 +317,68 @@ def notify(item: dict, source: dict, facts: dict, relations: list[dict]) -> None
     if facts.get("deadline"):
         parts.append(f"due {facts['deadline']}")
     body = " · ".join(p for p in parts if p)
-    from . import fcm
-
-    sent = fcm.send_to_all(title, body, {"source_id": str(source["id"]), "item_id": str(item["id"])})
+    when = item["published_at"] or item["collected_at"]
+    backlog = bool((item.get("metadata") or {}).get("backfill")) or (
+        when is not None and when < datetime.now(timezone.utc) - timedelta(days=BACKLOG_AGE_DAYS))
     with db.pool().connection() as conn:
+        conn.execute(
+            "INSERT INTO notifications (raw_item_id, source_id, title, body, backlog) VALUES (%s, %s, %s, %s, %s)",
+            (item["id"], source["id"], title, body, backlog),
+        )
         conn.execute("UPDATE raw_items SET notified_at = now() WHERE id = %s", (item["id"],))
         conn.commit()
-    log.info("item %s: push sent to %s device(s)", item["id"], sent)
+    log.info("item %s: push queued (%s)", item["id"], "backlog" if backlog else "fresh")
+
+
+def flush_notifications() -> None:
+    """Send queued pushes: a few fresh items one by one, many items (or an import) as one summary."""
+    if not config.fcm_enabled():
+        return
+    from . import fcm
+
+    for backlog, quiet, max_wait in ((False, FRESH_QUIET_SECONDS, FRESH_MAX_WAIT_SECONDS),
+                                     (True, BACKLOG_QUIET_SECONDS, BACKLOG_MAX_WAIT_SECONDS)):
+        with db.pool().connection() as conn:
+            rows = conn.execute(
+                """SELECT n.*, s.name AS source_name,
+                          extract(epoch FROM now() - n.created_at) AS age
+                     FROM notifications n LEFT JOIN sources s ON s.id = n.source_id
+                    WHERE n.sent_at IS NULL AND n.backlog = %s ORDER BY n.id""",
+                (backlog,),
+            ).fetchall()
+        if not rows:
+            continue
+        newest_age, oldest_age = rows[-1]["age"], rows[0]["age"]
+        if newest_age < quiet and oldest_age < max_wait:
+            continue  # still arriving; wait so they go out together
+        if len(rows) == 1 or (not backlog and len(rows) <= MAX_SINGLE_PUSHES):
+            for r in rows:
+                fcm.send_to_all(r["title"], r["body"], {"source_id": str(r["source_id"]), "item_id": str(r["raw_item_id"])})
+        else:
+            title, body, data = digest(rows, backlog)
+            fcm.send_to_all(title, body, data)
+        with db.pool().connection() as conn:
+            conn.execute("UPDATE notifications SET sent_at = now() WHERE id = ANY(%s)", ([r["id"] for r in rows],))
+            conn.commit()
+        log.info("sent %s %s notification(s)%s", len(rows), "backlog" if backlog else "fresh",
+                 " as one summary" if len(rows) > 1 and (backlog or len(rows) > MAX_SINGLE_PUSHES) else "")
+
+
+def digest(rows: list[dict], backlog: bool) -> tuple[str, str, dict]:
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r["source_name"] or "?"] = counts.get(r["source_name"] or "?", 0) + 1
+    title = (f"Imported {len(rows)} older items" if backlog else f"{len(rows)} new items")
+    per_source = " · ".join(f"{name} {n}" for name, n in sorted(counts.items(), key=lambda kv: -kv[1]))
+    titles = [r["title"].split(": ", 1)[-1] for r in rows[-3:]][::-1]
+    body = per_source + "\n" + "\n".join(f"• {t}" for t in titles)
+    if len(rows) > 3:
+        body += f"\n…and {len(rows) - 3} more"
+    sources = {r["source_id"] for r in rows}
+    data = {"digest": "1"}
+    if len(sources) == 1:
+        data["source_id"] = str(next(iter(sources)))
+    return title, body, data
 
 
 # ---------- I/O lane ----------
@@ -338,6 +406,95 @@ def poll_gmail(account_id: int) -> None:
         log.info("Classroom email for account %s: syncing its courses now", account_id)
 
 
+def select_posts(source: dict, posts: list, backfill: bool, *, allow_ai: bool = True) -> tuple[list, int]:
+    """Which listed posts to read in full. Older posts on a first import are pre-filtered by headline;
+    the ones skipped are stored (title only) so they count as seen. Returns (to_read, skipped)."""
+    from . import websites  # noqa: F401  (Post type)
+
+    known = store.known_external_ids(source["id"], [p.external_id for p in posts])
+    new = [p for p in posts if p.external_id not in known]
+    if not backfill:
+        return new[:MAX_NEW_PER_SYNC], 0
+    cutoff = datetime.now(timezone.utc) - timedelta(days=int(store.get_settings()["website_backfill_days"]))
+    new = [p for p in new if p.published_at is None or p.published_at >= cutoff]
+    if len(new) <= TITLE_FILTER_MIN:
+        return new, 0
+    keep_idx = None
+    if allow_ai:
+        try:
+            keep_idx = analysis.title_triage(source, [p.title for p in new], EXTRACT_MODEL, MAX_BACKFILL_READ)
+        except ClaudeRateLimited:
+            raise
+        except Exception:
+            log.exception("title pre-filter failed for source %s; reading the newest posts", source["id"])
+    if keep_idx is None:
+        keep_idx = list(range(min(len(new), MAX_BACKFILL_READ)))
+    keep = [new[i] for i in keep_idx]
+    keep_ids = {p.external_id for p in keep}
+    skipped = [p for p in new if p.external_id not in keep_ids]
+    for p in skipped:
+        status, raw_id = store.store_item(
+            source, external_id=p.external_id, body=f"{p.title}\n(older post, not read: skipped by the headline filter)",
+            published_at=p.published_at, url=p.url, metadata={"title": p.title, "backfill": True, "prefiltered": True},
+            analyze=False)
+        if status == "stored" and raw_id:
+            store_analysis(raw_id, "triage", "headline-filter", {
+                "relevant": False, "category": "other", "confidence": 0.6,
+                "reason": "Older post skipped by the headline pre-filter (not read in full)."})
+    return keep, len(skipped)
+
+
+def store_post(source: dict, adapter, post, html: str, backfill: bool) -> str:
+    from . import websites
+
+    article = adapter.extract(html, post.url, post.title)
+    if len(article.text) < 40 and not article.attachments:
+        return "empty"
+    body, _ = websites.compose_body(post, article, source["name"])
+    status, _ = store.store_item(
+        source, external_id=post.external_id, body=body, author=source["name"], published_at=post.published_at,
+        url=post.url, metadata={"title": post.title, "links": article.links[:20], "backfill": backfill,
+                                "attachments": [u for _, u in article.attachments]})
+    return status
+
+
+def sync_website(source_id: int, full: bool = False) -> None:
+    from . import websites
+
+    source = store.get_source(source_id)
+    if source is None or not source["enabled"]:
+        return
+    adapter = websites.adapter_for_source(source)
+    if adapter.mode == "phone":
+        store.set_source_status(source_id, "waiting for you: tap Check in the app (this site blocks automated visitors)")
+        return
+    backfill = full or not source["config"].get("synced_once")
+    try:
+        posts = adapter.list_posts(backfill)
+    except websites.SiteBlocked as exc:
+        store.update_source_config(source_id, {"mode": "phone"})
+        store.set_source_status(source_id, f"switched to Check on the phone: {exc}")
+        return
+    to_read, skipped = select_posts(source, posts, backfill)
+    stored = failed = 0
+    for post in to_read:
+        try:
+            if store_post(source, adapter, post, websites.get_html(post.url), backfill) == "queued":
+                stored += 1
+        except Exception as exc:  # noqa: BLE001 - one broken page must not stop the rest
+            failed += 1
+            log.warning("website %s: could not read %s: %s", source_id, post.url, exc)
+        time.sleep(websites.POLITE_DELAY)
+    store.update_source_config(source_id, {"synced_once": True})
+    summary = f"checked: {len(posts)} posts listed, {stored} new read"
+    if skipped:
+        summary += f", {skipped} older skipped by headline"
+    if failed:
+        summary += f", {failed} could not be read"
+    store.set_source_status(source_id, summary)
+    log.info("website source %s: %s", source_id, summary)
+
+
 _last_sync: dict[int, float] = {}
 
 
@@ -358,6 +515,16 @@ def scheduler_tick() -> None:
             store.enqueue("sync_classroom", {"source_id": c["id"]}, unique=True)
     for a in accounts:
         store.enqueue("poll_gmail", {"account_id": a["id"]}, unique=True)
+    with db.pool().connection() as conn:
+        sites = conn.execute(
+            """SELECT id FROM sources
+                WHERE kind = 'website' AND enabled AND COALESCE(config->>'mode', 'server') = 'server'
+                  AND (last_run_at IS NULL OR last_run_at < now() - make_interval(hours => %s))""",
+            (int(settings["website_poll_hours"]),),
+        ).fetchall()
+    for site in sites:
+        store.enqueue("sync_website", {"source_id": site["id"]}, unique=True)
+    flush_notifications()
 
 
 HANDLERS = {
@@ -365,6 +532,7 @@ HANDLERS = {
     "explore_link": lambda p: explore_link(p["resource_id"]),
     "sync_classroom": lambda p: sync_classroom(p["source_id"], bool(p.get("full"))),
     "poll_gmail": lambda p: poll_gmail(p["account_id"]),
+    "sync_website": lambda p: sync_website(p["source_id"], bool(p.get("full"))),
 }
 
 

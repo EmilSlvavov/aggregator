@@ -10,7 +10,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
-from . import config, db, store
+from . import config, db, store, worker
 
 
 @asynccontextmanager
@@ -110,6 +110,8 @@ _LIMITS = {
     "classroom_poll_minutes": (5, 1440),
     "gmail_poll_seconds": (60, 3600),
     "classroom_backfill_days": (7, 730),
+    "website_poll_hours": (1, 48),
+    "website_backfill_days": (0, 730),
 }
 
 
@@ -216,13 +218,121 @@ def sync_source(source_id: int, full: bool = False) -> dict:
     source = store.get_source(source_id)
     if source is None:
         raise HTTPException(404, "source not found")
-    if source["kind"] != "classroom":
+    if source["kind"] not in ("classroom", "website"):
         return {"status": "automatic", "reason": "chat messages arrive automatically from the phone"}
     if not source["enabled"]:
-        raise HTTPException(400, "turn the course on first")
+        raise HTTPException(400, "turn the source on first")
+    if source["kind"] == "website" and source["config"].get("mode") == "phone":
+        return {"status": "phone", "reason": "this site blocks automated visitors: check it from the phone"}
     payload = {"source_id": source_id, "full": True} if full else {"source_id": source_id}
-    store.enqueue("sync_classroom", payload, unique=True)
+    store.enqueue("sync_classroom" if source["kind"] == "classroom" else "sync_website", payload, unique=True)
     return {"status": "queued"}
+
+
+# ---------- websites ----------
+
+class WebsiteIn(BaseModel):
+    url: str = Field(min_length=3, max_length=2000)
+    name: str | None = None
+    interest_profile: str = ""
+
+
+class CaptureListIn(BaseModel):
+    url: str
+    html: str = Field(max_length=10_000_000)
+
+
+class CapturePageIn(BaseModel):
+    post: dict[str, Any]
+    html: str = Field(max_length=10_000_000)
+
+
+@app.post("/websites", dependencies=auth, status_code=201)
+def add_website(body: WebsiteIn) -> dict:
+    """Watch a website's news. Checks whether the server may read it, or whether the phone must."""
+    from . import websites
+
+    try:
+        url = websites.normalize_url(body.url)
+        websites.links.check_public(url)
+        adapter, mode, note = websites.probe(url)
+    except (ValueError, websites.links.UnsafeUrl) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"could not open the site: {exc}") from exc
+    ref = adapter.name if adapter.name != "website" else url
+    config_ = {"start_url": url, "mode": mode, "capture_url": adapter.capture_url, "adapter": adapter.name}
+    with db.pool().connection() as conn:
+        row = conn.execute(
+            """INSERT INTO sources (kind, external_ref, name, enabled, interest_profile, config)
+               VALUES ('website', %s, %s, TRUE, %s, %s)
+               ON CONFLICT (kind, external_ref) DO UPDATE SET enabled = TRUE, config = sources.config || EXCLUDED.config
+               RETURNING *""",
+            (ref, body.name or adapter.display_name(), body.interest_profile, Jsonb(config_)),
+        ).fetchone()
+        conn.commit()
+    if mode == "server":
+        store.enqueue("sync_website", {"source_id": row["id"]}, unique=True)
+        store.set_source_status(row["id"], "first check queued")
+    else:
+        store.set_source_status(row["id"], f"tap Check to read it from the phone ({note})")
+    return {**store.get_source(row["id"]), "note": note}
+
+
+def _website_source(source_id: int) -> dict:
+    source = store.get_source(source_id)
+    if source is None or source["kind"] != "website":
+        raise HTTPException(404, "website source not found")
+    if not source["enabled"]:
+        raise HTTPException(400, "turn the source on first")
+    return source
+
+
+@app.post("/sources/{source_id}/capture/list", dependencies=auth)
+def capture_list(source_id: int, body: CaptureListIn) -> dict:
+    """The phone sends the news page it has open; the server answers which posts to open next."""
+    from . import websites
+
+    source = _website_source(source_id)
+    adapter = websites.adapter_for_source(source)
+    if websites.looks_like_challenge(403, body.html):
+        return {"ready": False, "fetch": [], "reason": "the page is still showing the site's check"}
+    posts = adapter.parse_list(body.html, body.url)
+    if not posts:
+        return {"ready": False, "fetch": [], "reason": "no posts found on this page yet"}
+    backfill = not source["config"].get("synced_once")
+    try:
+        to_read, skipped = worker.select_posts(source, posts, backfill, allow_ai=True)
+    except worker.ClaudeRateLimited:
+        to_read, skipped = worker.select_posts(source, posts, backfill, allow_ai=False)
+    store.update_source_config(source_id, {"synced_once": True})
+    store.set_source_status(source_id, f"checked from the phone: {len(posts)} posts listed, {len(to_read)} to read"
+                            + (f", {skipped} older skipped by headline" if skipped else ""))
+    return {"ready": True, "listed": len(posts), "skipped": skipped,
+            "fetch": [{**p.as_dict(), "backfill": backfill} for p in to_read]}
+
+
+@app.post("/sources/{source_id}/capture/page", dependencies=auth)
+def capture_page(source_id: int, body: CapturePageIn) -> dict:
+    """One post page the phone opened, as HTML. Stored and queued for the AI."""
+    from . import websites
+
+    source = _website_source(source_id)
+    adapter = websites.adapter_for_source(source)
+    p = body.post
+    if not p.get("external_id") or not p.get("url"):
+        raise HTTPException(400, "post needs external_id and url")
+    if websites.looks_like_challenge(403, body.html):
+        return {"status": "blocked"}
+    published = None
+    if p.get("published_at"):
+        try:
+            published = datetime.fromisoformat(p["published_at"])
+        except ValueError:
+            pass
+    post = websites.Post(str(p["external_id"]), str(p["url"]), str(p.get("title") or ""), published)
+    status = worker.store_post(source, adapter, post, body.html, bool(p.get("backfill")))
+    return {"status": status}
 
 
 @app.post("/sources/{source_id}/reanalyze", dependencies=auth, status_code=202)

@@ -272,6 +272,14 @@ def _web(url: str) -> Fetched:
         resp.close()
         return Fetched(url, "web", f"HTTP {resp.status_code}")
     ctype = resp.headers.get("Content-Type", "").lower()
+    if "pdf" in ctype or urlparse(url).path.lower().endswith(".pdf"):
+        resp.close()
+        from .websites import pdf_text
+
+        text = pdf_text(url)
+        if not text:
+            return Fetched(url, "pdf", "PDF has no readable text (probably a scan)")
+        return Fetched(url, "pdf", "ok", title=urlparse(url).path.rsplit("/", 1)[-1], content=text)
     raw = _read_limited(resp)
     if "html" in ctype:
         soup = BeautifulSoup(raw, "html.parser")

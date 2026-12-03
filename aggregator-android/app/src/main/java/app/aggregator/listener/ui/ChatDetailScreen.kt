@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -61,7 +62,7 @@ private enum class ViewMode(val label: String) { SUMMARY("AI summary"), RAW("Raw
 /** One chat's repository: settings, plus the AI summary view and the raw view. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatDetailScreen(initial: Source, onBack: () -> Unit) {
+fun ChatDetailScreen(initial: Source, onBack: () -> Unit, onCapture: (Source) -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var source by remember { mutableStateOf(initial) }
@@ -121,14 +122,17 @@ fun ChatDetailScreen(initial: Source, onBack: () -> Unit) {
                         onToggle = { enabled -> update { it.setEnabled(source.id, enabled) } },
                         onEditInterests = { editingInterests = true },
                         onDelete = { confirmDelete = true },
-                        onSync = if (source.kind == "classroom") {
+                        onCapture = if (source.checkedFromPhone) ({ onCapture(source) }) else null,
+                        onSync = if (source.kind == "classroom" || (source.kind == "website" && !source.checkedFromPhone)) {
                             { full ->
                                 val client = ServerClient.fromSettings(context)
                                 if (client != null) {
                                     scope.launch {
                                         error = try {
                                             withContext(Dispatchers.IO) { client.syncSource(source.id, full) }
-                                            if (full) "Importing all posts of this course. New items appear as the AI " +
+                                            if (source.kind == "website") "Checking the site now. New posts appear as the AI " +
+                                                "reads them (tap Refresh in a few minutes)."
+                                            else if (full) "Importing all posts of this course. New items appear as the AI " +
                                                 "analyses them (tap Refresh)."
                                             else "Checking the course now. Tap Refresh in a minute."
                                         } catch (e: CancellationException) {
@@ -243,6 +247,7 @@ private fun SettingsCard(
     onDelete: () -> Unit,
     onSync: ((full: Boolean) -> Unit)?,
     onRecheck: () -> Unit,
+    onCapture: (() -> Unit)? = null,
 ) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -261,9 +266,17 @@ private fun SettingsCard(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = onEditInterests) { Text("Edit interests") }
                 if (onSync != null) OutlinedButton(onClick = { onSync(false) }) { Text("Check now") }
+                if (onCapture != null) Button(onClick = onCapture) { Text("Check (opens site)") }
+            }
+            if (onCapture != null) {
+                Text(
+                    "This site blocks automated visitors, so it is checked from your phone: the page opens in the " +
+                        "app and new posts are read while you watch.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (onSync != null) OutlinedButton(onClick = { onSync(true) }) { Text("Import everything") }
+                if (onSync != null && source.kind == "classroom") OutlinedButton(onClick = { onSync(true) }) { Text("Import everything") }
                 if (source.enabled) OutlinedButton(onClick = onRecheck) { Text("Re-check 24 h") }
             }
             source.lastStatus?.let {
@@ -274,7 +287,14 @@ private fun SettingsCard(
                 )
             }
             TextButton(onClick = onDelete) {
-                Text(if (source.kind == "classroom") "Remove course" else "Remove chat", color = MaterialTheme.colorScheme.error)
+                Text(
+                    when (source.kind) {
+                        "classroom" -> "Remove course"
+                        "website" -> "Remove website"
+                        else -> "Remove chat"
+                    },
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
         }
     }
