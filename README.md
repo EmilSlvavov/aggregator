@@ -167,19 +167,26 @@ two people; each gets their own copy. Matching only links facts within one perso
 **After updating:** everything collected so far belongs to you (the *owner*), and your phone keeps
 using the same token (`APP_API_TOKEN` in `.env`).
 
-### Add a friend
+### Add a friend (invite link, v0.5.2)
 
-1. On the server:
-   ```bash
-   cd ~/aggregator/aggregator-server && ./update.sh
-   docker compose exec api python -m app.users add ana     # prints ana's token (shown once)
-   ```
-2. Tailscale admin console → **Machines → aggregator → ⋯ → Share** → invite the friend's Tailscale
-   account. They can reach only that machine.
-3. On the friend's phone: install Tailscale (accept the share) and the APK, then
-   **Settings → Server**: `http://<the server's 100.x address>:8000` + their token → **Save & test**
-   (shows "Connected as ana") → notification access, battery Unrestricted → **Push notifications →
-   Enable & test** → **Sources → + Add**: Connect Google account (their own), websites, chats.
+The server stays reachable only through Tailscale; the invite just does the typing for you.
+
+1. **Once:** Tailscale admin console → **Machines → aggregator → ⋯ → Share** → copy the share link.
+   (They can reach only that machine.) Make sure **Settings → Server** in your app uses the server's
+   **100.x address**: Tailscale names don't work for people you share with.
+2. **Your app → Settings → People → Invite someone**: their name, weekly AI share (default 10%), and
+   the Tailscale share link (remembered for next time) → **Create & share** → send it in any chat,
+   together with the APK.
+3. **Their phone:** install Tailscale, sign in and accept the share link; install the APK; with
+   Tailscale on, open the invite link → **Open in the Aggregator app** → **Join**. The app checks the
+   connection, turns on uploads and push notifications. If the link doesn't open the app, they copy
+   the whole message and tap **Settings → Server → Paste invite**.
+4. They grant notification access (Settings → Setup) and add their own sources and Google account.
+
+The invite link only works with Tailscale on (it points at the server's 100.x address), and the token
+is after `#` in the link, which the browser never sends anywhere. **People** in your app also shows
+everyone's week, changes a weekly share, makes a **New invite** (the old link stops working) and
+removes a person with all of their data. The command line below does the same on the server.
 
 ### Weekly AI share
 

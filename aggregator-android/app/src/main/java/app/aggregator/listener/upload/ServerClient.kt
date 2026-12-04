@@ -66,6 +66,19 @@ data class UserWeek(val name: String, val isAdmin: Boolean, val week: WeekShare)
 /** Who the token belongs to. */
 data class Me(val name: String, val isAdmin: Boolean, val week: WeekShare?)
 
+/** Someone using the server (owner's People card). */
+data class Person(
+    val id: Long,
+    val name: String,
+    val isOwner: Boolean,
+    val sources: Int,
+    val phones: Int,
+    val week: WeekShare,
+)
+
+/** A fresh token for a person: shown only once, so it goes straight into an invite. */
+data class PersonToken(val id: Long, val name: String, val token: String)
+
 /** Answer to the news page the phone sent: which posts to open next. */
 data class CaptureList(val ready: Boolean, val reason: String?, val listed: Int, val skipped: Int, val fetch: List<JSONObject>)
 
@@ -232,6 +245,25 @@ class ServerClient(private val baseUrl: String, private val token: String) {
     fun me(): Me {
         val json = JSONObject(ok("GET", "/me"))
         return Me(json.optString("name"), json.optBoolean("is_admin"), json.optJSONObject("week")?.toWeek())
+    }
+
+    // ---------- people (owner only) ----------
+
+    fun people(): List<Person> = JSONArray(ok("GET", "/people")).objects().map { it.toPerson() }
+
+    /** capPercent null = no weekly cap. */
+    fun invitePerson(name: String, capPercent: Double?): PersonToken =
+        JSONObject(ok("POST", "/people", JSONObject().put("name", name).put("cap_percent", capPercent ?: JSONObject.NULL)))
+            .toPersonToken()
+
+    fun setCap(id: Long, capPercent: Double?): Person =
+        JSONObject(ok("PATCH", "/people/$id", JSONObject().put("cap_percent", capPercent ?: JSONObject.NULL))).toPerson()
+
+    /** New token (for a new invite); the person's old token stops working. */
+    fun renewToken(id: Long): PersonToken = JSONObject(ok("POST", "/people/$id/token", JSONObject())).toPersonToken()
+
+    fun removePerson(id: Long) {
+        ok("DELETE", "/people/$id")
     }
 
     // ---------- websites ----------
@@ -407,6 +439,17 @@ private fun JSONObject.toWeek() = WeekShare(
     paused = optBoolean("paused"),
     resetsLabel = optString("resets_label"),
 )
+
+private fun JSONObject.toPerson() = Person(
+    id = getLong("id"),
+    name = optString("name"),
+    isOwner = optBoolean("is_owner"),
+    sources = optInt("sources"),
+    phones = optInt("phones"),
+    week = optJSONObject("week")?.toWeek() ?: WeekShare(0.0, null, null, false, ""),
+)
+
+private fun JSONObject.toPersonToken() = PersonToken(getLong("id"), optString("name"), getString("token"))
 
 private fun JSONObject.toSource() = Source(
     id = getLong("id"),

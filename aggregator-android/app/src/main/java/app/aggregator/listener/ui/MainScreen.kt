@@ -37,6 +37,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -49,6 +50,7 @@ import app.aggregator.listener.capture.MessageListenerService
 import app.aggregator.listener.capture.WatchedApps
 import app.aggregator.listener.data.CapturedMessage
 import app.aggregator.listener.data.UploadState
+import app.aggregator.listener.upload.Invite
 import app.aggregator.listener.upload.ServerClient
 import app.aggregator.listener.upload.ServerException
 import app.aggregator.listener.upload.Settings
@@ -65,7 +67,7 @@ private fun hasNotificationAccess(context: Context): Boolean =
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DeviceScreen() {
+fun DeviceScreen(onInvite: (Invite) -> Unit = {}) {
     val context = LocalContext.current
     val app = context.applicationContext as ListenerApp
     val dao = remember { app.database.messages() }
@@ -94,8 +96,9 @@ fun DeviceScreen() {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { PermissionsCard(accessGranted) }
-            item { ServerCard(pendingCount) }
+            item { ServerCard(pendingCount, onInvite) }
             item { PushCard() }
+            item { PeopleCard() }
             item { AgentSettingsCard() }
             item { UsageCard() }
             item { StoredDataCard() }
@@ -152,8 +155,9 @@ private fun PermissionsCard(accessGranted: Boolean) {
 }
 
 @Composable
-private fun ServerCard(pendingCount: Int) {
+private fun ServerCard(pendingCount: Int, onInvite: (Invite) -> Unit) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val settings = remember { Settings(context) }
     val scope = rememberCoroutineScope()
     var url by remember { mutableStateOf(settings.serverUrl) }
@@ -225,6 +229,11 @@ private fun ServerCard(pendingCount: Int) {
                     status = if (settings.isUploadConfigured) "Upload started" else "Turn on upload first"
                 }) { Text("Upload now") }
             }
+            OutlinedButton(onClick = {
+                val invite = Invite.parse(clipboard.getText()?.text)
+                if (invite != null) onInvite(invite)
+                else status = "No invite in the clipboard. Copy the whole invite message (or link) first."
+            }) { Text("Paste invite") }
             status?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
         }
     }
