@@ -158,6 +158,20 @@ the items loaded on screen.
 Matches are highlighted. While a search is on, **Clear all** is hidden; to delete just the results,
 hold one, tap **All**, then **Delete**.
 
+## Opening the original (v0.5.3)
+
+**Tap** an item in AI summary or Raw messages (the "↗ Open …" line at the bottom says where it goes):
+
+- **Google Classroom**: that announcement, assignment or material (a grade opens your submission), in the
+  Classroom app if installed, else the browser.
+- **Website**: that exact post.
+- **Messenger / WhatsApp / Telegram / Viber**: that chat. These apps have no link to a conversation, so the
+  app reuses the chat's own notification tap action, which Android keeps only until the phone restarts.
+  After a restart a chat opens directly again once it has shown a notification (ones still on screen
+  count at once); until then the tap opens the app at its chat list and says so.
+
+Links inside a card (explored pages, links from the post) still open on their own when tapped.
+
 ## Several people on one server (v0.5)
 
 Each person has their own token and sees only their own chats, courses, websites, Google account,
