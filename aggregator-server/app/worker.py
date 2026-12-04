@@ -1,11 +1,12 @@
 """Background worker with two lanes.
 
-AI lane (one job at a time, Claude via your Pro subscription): analyse items, explore links,
-match facts across sources, send push notifications.
+AI lane (AI_PARALLEL Claude calls at once, default 2, via your Pro subscription): analyse
+items, explore links, match facts across sources, send push notifications. Messages from the same
+chat are still analysed one after another, so a reply is judged with the earlier verdicts.
 I/O lane (fast, no AI): Classroom syncs, Gmail trigger checks, and the scheduler that queues them.
 
-When the subscription's usage limit is hit, AI jobs wait and resume after the window resets.
-Several people can share the server: the AI lane takes turns between them, and a person whose
+When the subscription's usage limit is hit, all AI work pauses and resumes after the window resets.
+Several people can share the server: free AI slots go to them in turn, and a person whose
 weekly AI share (users.weekly_cap_percent) is used up waits until the week resets.
 """
 
@@ -29,6 +30,7 @@ EXTRACT_MODEL = os.environ.get("EXTRACT_MODEL", "sonnet")
 RELEVANCE_THRESHOLD = float(os.environ.get("RELEVANCE_THRESHOLD", "0.5"))
 MATCH_MIN_SIMILARITY = float(os.environ.get("MATCH_MIN_SIMILARITY", "0.6"))
 RATE_LIMIT_PAUSE_MIN = int(os.environ.get("RATE_LIMIT_PAUSE_MINUTES", "30"))
+AI_PARALLEL = max(1, min(8, int(os.environ.get("AI_PARALLEL", "2"))))  # Claude calls running at once
 MAX_ATTEMPTS = 5
 IDLE_SLEEP_SECONDS = 3
 SCHEDULER_INTERVAL = 30
@@ -58,29 +60,48 @@ class PermanentError(RuntimeError):
 
 _last_served: dict[int, int] = {}  # AI lane: user -> sequence number of their last job taken
 _serve_seq = itertools.count()
+_ai_claim_lock = threading.Lock()   # AI slots pick their next job one at a time (turns, same-chat rule)
+_ai_paused_until = 0.0              # time.time() until which no AI job starts (subscription limit hit)
+
+# A message isn't analysed while another message from the same source is being analysed.
+_SAME_SOURCE_BUSY = """
+    AND NOT (j.kind = 'analyze_item' AND EXISTS (
+        SELECT 1 FROM jobs r JOIN raw_items ri ON ri.id = (r.payload->>'raw_item_id')::bigint
+         WHERE r.status = 'running' AND r.kind = 'analyze_item'
+           AND ri.source_id = (SELECT source_id FROM raw_items WHERE id = (j.payload->>'raw_item_id')::bigint)))"""
 
 
 def claim_job(kinds: list[str]) -> dict | None:
     """Next ready job. For AI work: users take turns (the one served longest ago goes first),
-    and users whose weekly AI share is used up are skipped until the week resets."""
+    users whose weekly AI share is used up are skipped until the week resets, and messages
+    from one chat are analysed in order, one at a time."""
     ai = bool(set(kinds) & set(AI_KINDS))
-    skip = usage.blocked_users() if ai else []
-    turn = sorted(_last_served, key=_last_served.get) if ai else []
+    if not ai:
+        return _claim(kinds, [], [], "")
+    if time.time() < _ai_paused_until:
+        return None
+    with _ai_claim_lock:
+        turn = sorted(_last_served, key=_last_served.get)
+        job = _claim(kinds, usage.blocked_users(), turn, _SAME_SOURCE_BUSY)
+        if job is not None and job["user_id"] is not None:
+            _last_served[job["user_id"]] = next(_serve_seq)
+    return job
+
+
+def _claim(kinds: list[str], skip: list[int], turn: list[int], extra: str) -> dict | None:
     with db.pool().connection() as conn:
         job = conn.execute(
             """UPDATE jobs SET status = 'running', updated_at = now()
-                WHERE id = (SELECT id FROM jobs
-                             WHERE status = 'queued' AND run_after <= now() AND kind = ANY(%(kinds)s)
-                               AND (user_id IS NULL OR NOT user_id = ANY(%(skip)s::bigint[]))
-                             ORDER BY array_position(%(turn)s::bigint[], user_id) NULLS FIRST, id
+                WHERE id = (SELECT j.id FROM jobs j
+                             WHERE j.status = 'queued' AND j.run_after <= now() AND j.kind = ANY(%(kinds)s)
+                               AND (j.user_id IS NULL OR NOT j.user_id = ANY(%(skip)s::bigint[]))""" + extra + """
+                             ORDER BY array_position(%(turn)s::bigint[], j.user_id) NULLS FIRST, j.id
                              FOR UPDATE SKIP LOCKED
                              LIMIT 1)
             RETURNING *""",
             {"kinds": kinds, "skip": skip, "turn": turn},
         ).fetchone()
         conn.commit()
-    if ai and job is not None and job["user_id"] is not None:
-        _last_served[job["user_id"]] = next(_serve_seq)
     return job
 
 
@@ -298,6 +319,7 @@ def match_item(item: dict, source: dict, facts: dict) -> list[dict]:
                ON CONFLICT (raw_item_id) DO UPDATE SET embedding = EXCLUDED.embedding""",
             (item["id"], vector),
         )
+        conn.commit()  # visible to items analysed at the same time, so one of a pair finds the other
         candidates = conn.execute(
             """SELECT e.raw_item_id, 1 - (e.embedding <=> %s::vector) AS similarity, s.name AS source_name
                  FROM item_embeddings e
@@ -591,6 +613,7 @@ HANDLERS = {
 
 
 def run_job(job: dict) -> None:
+    global _ai_paused_until
     usage.clear()
     handler = HANDLERS.get(job["kind"])
     if handler is None:
@@ -599,7 +622,8 @@ def run_job(job: dict) -> None:
     try:
         handler(job["payload"])
     except ClaudeRateLimited as exc:
-        log.warning("usage limit reached; pausing job %s for %s min", job["id"], RATE_LIMIT_PAUSE_MIN)
+        log.warning("usage limit reached; pausing AI work for %s min (job %s)", RATE_LIMIT_PAUSE_MIN, job["id"])
+        _ai_paused_until = max(_ai_paused_until, time.time() + RATE_LIMIT_PAUSE_MIN * 60)
         finish(job["id"], "queued", str(exc), delay_min=RATE_LIMIT_PAUSE_MIN)
         return
     except PermanentError as exc:
@@ -643,12 +667,11 @@ def main() -> None:
     with db.pool().connection() as conn:  # jobs left 'running' by a restart go back to the queue
         conn.execute("UPDATE jobs SET status = 'queued' WHERE status = 'running'")
         conn.commit()
-    log.info("worker started (triage=%s, extract=%s, google=%s, push=%s)",
-             TRIAGE_MODEL, EXTRACT_MODEL, config.google_enabled(), config.fcm_enabled())
-    threads = [
-        threading.Thread(target=lane, args=("ai", AI_KINDS, False), daemon=True),
-        threading.Thread(target=lane, args=("io", IO_KINDS, True), daemon=True),
-    ]
+    log.info("worker started (triage=%s, extract=%s, AI calls at once=%s, google=%s, push=%s)",
+             TRIAGE_MODEL, EXTRACT_MODEL, AI_PARALLEL, config.google_enabled(), config.fcm_enabled())
+    threads = [threading.Thread(target=lane, args=(f"ai-{n}", AI_KINDS, False), daemon=True)
+               for n in range(1, AI_PARALLEL + 1)]
+    threads.append(threading.Thread(target=lane, args=("io", IO_KINDS, True), daemon=True))
     for t in threads:
         t.start()
     while not _stop.is_set():

@@ -175,9 +175,15 @@ Anthropic doesn't publish the real limit; adjust the estimate in `.env` if you l
 
 When a share is used up, that person gets one push: **"AI paused until Mon 00:00"**. Their messages,
 posts and grades keep being collected and are readable in the app; the AI work waits and runs after
-the reset (an older backlog becomes one "Imported N older items" push). Others are not affected, and
-the AI lane takes turns, so one person's big import doesn't hold up anyone else.
+the reset (an older backlog becomes one "Imported N older items" push). Others are not affected.
 **Settings → AI usage** shows your share; the owner also sees everyone's week.
+
+**Parallel AI calls.** The worker runs `AI_PARALLEL` Claude calls at once (default 2, max 8; set it in
+`.env`, then `./update.sh`). Free slots go to people in turn, so one person's big import can't take
+them all, and messages from one chat are still analysed in order so replies keep their context.
+More slots finish a backlog sooner but don't use less of the plan: they use up the 5-hour window
+faster, and each call is a process with a few hundred MB of memory. When Claude's usage limit is hit,
+all AI work pauses for 30 minutes and then resumes.
 
 ```bash
 docker compose exec api python -m app.users list               # people, phones, this week's AI use

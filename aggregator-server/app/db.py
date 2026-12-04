@@ -14,7 +14,7 @@ def pool() -> ConnectionPool:
         _pool = ConnectionPool(
             os.environ["DATABASE_URL"],
             min_size=1,
-            max_size=5,
+            max_size=12,  # api requests, or the worker's AI slots + I/O lane
             kwargs={"row_factory": dict_row},
             open=True,
         )
