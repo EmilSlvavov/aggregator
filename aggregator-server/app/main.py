@@ -411,11 +411,27 @@ def ingest(user: User, item: IngestIn) -> dict:
 
 
 @app.get("/sources/{source_id}/items")
-def source_items(user: User, source_id: int, limit: int = 50, relevant_only: bool = False) -> list[dict]:
-    """Raw items with latest triage, extraction, explored links and matches in other sources."""
+def source_items(user: User, source_id: int, limit: int = 50, relevant_only: bool = False,
+                 q: str | None = None) -> list[dict]:
+    """Raw items with latest triage, extraction, explored links and matches in other sources.
+
+    q searches the items (every word must appear, "quoted phrases" stay together). In the summary
+    view (relevant_only) it looks in the summary, the original message and explored pages, and
+    returns snippets for matches the card doesn't show; in the raw view, in the messages."""
+    from . import search
+
     _own_source(source_id, user)
+    words = search.terms(q)
+    if relevant_only:
+        haystack = """concat_ws(' ', r.author, r.body, e.result->>'title', e.result->>'summary',
+                                e.result->>'posted_by', e.result->>'deadline', (e.result->'key_points')::text,
+                                (SELECT string_agg(concat_ws(' ', l.title, l.summary->>'summary',
+                                                            (l.summary->'key_points')::text, l.content), ' ')
+                                   FROM linked_resources l WHERE l.raw_item_id = r.id))"""
+    else:
+        haystack = "concat_ws(' ', r.author, r.body)"
     with db.pool().connection() as conn:
-        return conn.execute(
+        rows = conn.execute(
             """SELECT r.id, r.source_id, r.external_id, r.author, r.published_at, r.collected_at,
                       r.body, r.url, r.metadata, r.notified_at,
                       t.result AS triage,
@@ -423,7 +439,8 @@ def source_items(user: User, source_id: int, limit: int = 50, relevant_only: boo
                       COALESCE((
                         SELECT json_agg(json_build_object(
                                  'url', l.url, 'depth', l.depth, 'kind', l.kind, 'status', l.status,
-                                 'title', l.title, 'summary', l.summary, 'parent_url', p.url) ORDER BY l.id)
+                                 'title', l.title, 'summary', l.summary, 'parent_url', p.url,
+                                 'content', CASE WHEN %(search)s THEN l.content END) ORDER BY l.id)
                           FROM linked_resources l
                           LEFT JOIN linked_resources p ON p.id = l.parent_id
                          WHERE l.raw_item_id = r.id), '[]'::json) AS links,
@@ -437,7 +454,7 @@ def source_items(user: User, source_id: int, limit: int = 50, relevant_only: boo
                                             ORDER BY a.created_at DESC LIMIT 1)))
                           FROM item_links il
                           JOIN raw_items o ON o.id = CASE WHEN il.item_id = r.id THEN il.other_item_id ELSE il.item_id END
-                          JOIN sources s2 ON s2.id = o.source_id AND s2.user_id = %s
+                          JOIN sources s2 ON s2.id = o.source_id AND s2.user_id = %(user)s
                          WHERE il.item_id = r.id OR il.other_item_id = r.id), '[]'::json) AS related
                  FROM raw_items r
                  LEFT JOIN LATERAL (SELECT result, created_at FROM analyses
@@ -448,12 +465,15 @@ def source_items(user: User, source_id: int, limit: int = 50, relevant_only: boo
                                      WHERE raw_item_id = r.id AND stage = 'extract'
                                        AND created_at >= t.created_at
                                      ORDER BY created_at DESC LIMIT 1) e ON TRUE
-                WHERE r.source_id = %s AND r.deleted_at IS NULL
-                  AND (NOT %s OR (t.result->>'relevant')::boolean)
+                WHERE r.source_id = %(source)s AND r.deleted_at IS NULL
+                  AND (NOT %(relevant)s OR (t.result->>'relevant')::boolean)
+                  AND (NOT %(search)s OR """ + haystack + """ ILIKE ALL(%(patterns)s::text[]))
                 ORDER BY COALESCE(r.published_at, r.collected_at) DESC
-                LIMIT %s""",
-            (user["id"], source_id, relevant_only, min(max(limit, 1), 500)),
+                LIMIT %(limit)s""",
+            {"user": user["id"], "source": source_id, "relevant": relevant_only, "search": bool(words),
+             "patterns": search.like_patterns(words), "limit": min(max(limit, 1), 500)},
         ).fetchall()
+    return [search.add_snippets(row, words, relevant_only) for row in rows]
 
 
 # ---------- deleting items ----------
