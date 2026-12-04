@@ -9,6 +9,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.net.URLEncoder
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 
@@ -104,6 +105,9 @@ data class RelatedItem(
     val title: String?,
 )
 
+/** Where a search word was found when the card doesn't show it (e.g. inside an explored page). */
+data class Snippet(val where: String, val text: String)
+
 data class Item(
     val id: Long,
     val author: String?,
@@ -115,6 +119,7 @@ data class Item(
     val extraction: Extraction?,
     val links: List<ExploredLink> = emptyList(),
     val related: List<RelatedItem> = emptyList(),
+    val snippets: List<Snippet> = emptyList(),
 )
 
 data class FirebaseConfig(val projectId: String, val senderId: String, val appId: String, val apiKey: String)
@@ -172,9 +177,12 @@ class ServerClient(private val baseUrl: String, private val token: String) {
         ok("DELETE", "/sources/$id")
     }
 
-    fun items(sourceId: Long, relevantOnly: Boolean, limit: Int = 200): List<Item> =
-        JSONArray(ok("GET", "/sources/$sourceId/items?relevant_only=$relevantOnly&limit=$limit"))
+    /** query: words that must all appear ("quoted phrases" stay together); blank = everything. */
+    fun items(sourceId: Long, relevantOnly: Boolean, query: String = "", limit: Int = 200): List<Item> {
+        val q = if (query.isBlank()) "" else "&q=" + URLEncoder.encode(query.trim(), "UTF-8")
+        return JSONArray(ok("GET", "/sources/$sourceId/items?relevant_only=$relevantOnly&limit=$limit$q"))
             .objects().map { it.toItem() }
+    }
 
     /** Deletes items (summary, raw message, explored links). They can be restored for about a minute. */
     fun deleteItems(ids: Collection<Long>): List<Long> =
@@ -459,6 +467,7 @@ private fun JSONObject.toItem() = Item(
             title = r.str("title"),
         )
     }.orEmpty(),
+    snippets = optJSONArray("snippets")?.objects()?.map { Snippet(it.optString("where"), it.optString("text")) }.orEmpty(),
 )
 
 private fun JSONObject.toSettings() = AgentSettings(

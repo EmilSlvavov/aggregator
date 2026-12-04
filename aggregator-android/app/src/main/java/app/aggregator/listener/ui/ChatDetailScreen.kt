@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -56,19 +58,25 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import app.aggregator.listener.upload.Item
+import app.aggregator.listener.upload.Snippet
 import app.aggregator.listener.upload.ServerClient
 import app.aggregator.listener.upload.Source
 import app.aggregator.listener.upload.describe
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -93,7 +101,16 @@ fun ChatDetailScreen(initial: Source, onBack: () -> Unit, onCapture: (Source) ->
     val selecting = selected.isNotEmpty()
     val snackbar = remember { SnackbarHostState() }
     val clipboard = LocalClipboardManager.current
+    val focusManager = LocalFocusManager.current
+    var query by rememberSaveable { mutableStateOf("") }        // what's typed
+    var activeQuery by rememberSaveable { mutableStateOf("") }  // what the list shows (typing settles first)
+    val searching = activeQuery.isNotBlank()
+    val terms = remember(activeQuery) { searchTerms(activeQuery) }
     val visible = if (mode == ViewMode.SUMMARY) items.filter { it.extraction != null } else items
+
+    LaunchedEffect(query) {
+        if (query.isBlank()) activeQuery = "" else { delay(400); activeQuery = query.trim() }
+    }
 
     BackHandler(enabled = selecting) { selected = emptySet() }
     LaunchedEffect(mode) { selected = emptySet() }
@@ -136,12 +153,15 @@ fun ChatDetailScreen(initial: Source, onBack: () -> Unit, onCapture: (Source) ->
         selected = if (id in selected) selected - id else selected + id
     }
 
-    LaunchedEffect(reloadKey, mode) {
+    LaunchedEffect(reloadKey, mode, activeQuery) {
         val client = ServerClient.fromSettings(context) ?: return@LaunchedEffect
         loading = true
         error = null
+        selected = emptySet()
         try {
-            items = withContext(Dispatchers.IO) { client.items(source.id, relevantOnly = mode == ViewMode.SUMMARY) }
+            items = withContext(Dispatchers.IO) {
+                client.items(source.id, relevantOnly = mode == ViewMode.SUMMARY, query = activeQuery)
+            }
         } catch (e: CancellationException) {
             throw e // superseded by a newer refresh or tab switch; not an error
         } catch (e: Exception) {
@@ -192,7 +212,9 @@ fun ChatDetailScreen(initial: Source, onBack: () -> Unit, onCapture: (Source) ->
                     navigationIcon = { TextButton(onClick = onBack) { Text("← Back") } },
                     actions = {
                         TextButton(onClick = { reloadKey++ }) { Text("Refresh") }
-                        TextButton(onClick = { confirmClear = true }, enabled = items.isNotEmpty()) { Text("Clear all") }
+                        if (!searching) {
+                            TextButton(onClick = { confirmClear = true }, enabled = items.isNotEmpty()) { Text("Clear all") }
+                        }
                     },
                 )
             }
@@ -263,6 +285,46 @@ fun ChatDetailScreen(initial: Source, onBack: () -> Unit, onCapture: (Source) ->
                         }
                     }
                 }
+                item(key = "search") {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        placeholder = {
+                            Text(
+                                if (mode == ViewMode.SUMMARY) "Search summaries, messages, explored pages"
+                                else "Search messages",
+                                maxLines = 1,
+                            )
+                        },
+                        leadingIcon = { Text("🔍") },
+                        trailingIcon = if (query.isNotEmpty()) {
+                            { TextButton(onClick = { query = ""; focusManager.clearFocus() }) { Text("✕") } }
+                        } else {
+                            null
+                        },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = {
+                            activeQuery = query.trim()
+                            focusManager.clearFocus()
+                        }),
+                    )
+                }
+                if (searching && !loading && error == null) {
+                    item {
+                        Text(
+                            when {
+                                visible.isEmpty() && mode == ViewMode.SUMMARY ->
+                                    "Nothing found for “$activeQuery” in the summaries. The Raw messages tab also has " +
+                                        "messages the AI skipped."
+                                visible.isEmpty() -> "Nothing found for “$activeQuery”."
+                                else -> "${visible.size} result${if (visible.size == 1) "" else "s"} for “$activeQuery”"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                }
                 error?.let { message -> item { Text(message, color = MaterialTheme.colorScheme.error) } }
                 if (visible.isNotEmpty() && !selecting) {
                     item {
@@ -277,7 +339,7 @@ fun ChatDetailScreen(initial: Source, onBack: () -> Unit, onCapture: (Source) ->
                 when (mode) {
                     ViewMode.SUMMARY -> {
                         val summaries = items.filter { it.extraction != null }
-                        if (summaries.isEmpty() && !loading) {
+                        if (summaries.isEmpty() && !loading && !searching) {
                             item {
                                 Text(
                                     if (source.enabled) "No relevant information found yet. The Raw tab shows " +
@@ -292,18 +354,18 @@ fun ChatDetailScreen(initial: Source, onBack: () -> Unit, onCapture: (Source) ->
                                 selected = item.id in selected,
                                 onToggle = { toggle(item.id) },
                                 onDelete = { deleteWithUndo(setOf(item.id)) { it.deleteItems(listOf(item.id)) } },
-                            ) { SummaryCard(item, selecting, item.id in selected) }
+                            ) { SummaryCard(item, selecting, item.id in selected, terms) }
                         }
                     }
                     ViewMode.RAW -> {
-                        if (items.isEmpty() && !loading) item { Text("No stored messages yet.") }
+                        if (items.isEmpty() && !loading && !searching) item { Text("No stored messages yet.") }
                         items(items, key = { it.id }) { item ->
                             DeletableItem(
                                 selecting = selecting,
                                 selected = item.id in selected,
                                 onToggle = { toggle(item.id) },
                                 onDelete = { deleteWithUndo(setOf(item.id)) { it.deleteItems(listOf(item.id)) } },
-                            ) { RawCard(item, selecting, item.id in selected) }
+                            ) { RawCard(item, selecting, item.id in selected, terms) }
                         }
                     }
                 }
@@ -508,8 +570,9 @@ private fun selectedColors(selected: Boolean, normal: Color) =
     CardDefaults.cardColors(containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer else normal)
 
 @Composable
-private fun SummaryCard(item: Item, selecting: Boolean = false, selected: Boolean = false) {
+private fun SummaryCard(item: Item, selecting: Boolean = false, selected: Boolean = false, terms: List<String> = emptyList()) {
     val e = item.extraction ?: return
+    val mark = highlightStyle()
     val uriHandler = LocalUriHandler.current
     Card(Modifier.fillMaxWidth(), colors = selectedColors(selected, MaterialTheme.colorScheme.surfaceContainerHighest)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -520,11 +583,12 @@ private fun SummaryCard(item: Item, selecting: Boolean = false, selected: Boolea
                     Text("Action required", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
                 }
             }
-            Text(e.title, style = MaterialTheme.typography.titleMedium)
+            Text(highlight(e.title, terms, mark), style = MaterialTheme.typography.titleMedium)
             LabeledLine("Posted by", e.postedBy ?: item.author ?: "unknown")
             e.deadline?.let { LabeledLine("Deadline", formatDeadline(it)) }
-            Text(e.summary, style = MaterialTheme.typography.bodyMedium)
-            e.keyPoints.forEach { Text("• $it", style = MaterialTheme.typography.bodyMedium) }
+            Text(highlight(e.summary, terms, mark), style = MaterialTheme.typography.bodyMedium)
+            e.keyPoints.forEach { Text(highlight("• $it", terms, mark), style = MaterialTheme.typography.bodyMedium) }
+            SnippetLines(item.snippets, terms)
             e.links.forEach { link ->
                 Text(
                     "🔗 ${link.description.ifBlank { link.url }}",
@@ -558,13 +622,13 @@ private fun SummaryCard(item: Item, selecting: Boolean = false, selected: Boolea
                 ) {
                     Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(
-                            link.title ?: link.url,
+                            highlight(link.title ?: link.url, terms, mark),
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.clickable { runCatching { uriHandler.openUri(link.url) } },
                         )
-                        link.summary?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                        link.keyPoints.take(5).forEach { Text("• $it", style = MaterialTheme.typography.bodySmall) }
+                        link.summary?.let { Text(highlight(it, terms, mark), style = MaterialTheme.typography.bodySmall) }
+                        link.keyPoints.take(5).forEach { Text(highlight("• $it", terms, mark), style = MaterialTheme.typography.bodySmall) }
                         Text(
                             if (link.parentUrl != null) "Found on ${link.parentUrl}" else "Linked in the original post",
                             style = MaterialTheme.typography.labelSmall,
@@ -603,8 +667,9 @@ private fun LabeledLine(label: String, value: String) {
 }
 
 @Composable
-private fun RawCard(item: Item, selecting: Boolean = false, selected: Boolean = false) {
+private fun RawCard(item: Item, selecting: Boolean = false, selected: Boolean = false, terms: List<String> = emptyList()) {
     val t = item.triage
+    val mark = highlightStyle()
     val (verdict, color) = when {
         t == null -> "Waiting for AI analysis…" to MaterialTheme.colorScheme.onSurfaceVariant
         t.relevant -> "Kept · ${categoryLabel(t.category)} · ${(t.confidence * 100).toInt()}% — ${t.reason}" to
@@ -615,14 +680,58 @@ private fun RawCard(item: Item, selecting: Boolean = false, selected: Boolean = 
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 SelectBox(selecting, selected)
-                Text(item.author ?: "unknown", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Text(highlight(item.author ?: "unknown", terms, mark), fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                 Text(
                     formatServerTime(item.publishedAt ?: item.collectedAt).orEmpty(),
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-            Text(item.body, style = MaterialTheme.typography.bodyMedium)
+            Text(highlight(item.body, terms, mark), style = MaterialTheme.typography.bodyMedium)
+            SnippetLines(item.snippets, terms)
             Text(verdict, style = MaterialTheme.typography.bodySmall, color = if (color == Color.Unspecified) Color.Gray else color)
+        }
+    }
+}
+
+/** Search words as the server splits them: spaces separate words, "quoted phrases" stay together. */
+private fun searchTerms(query: String): List<String> =
+    Regex("\"([^\"]+)\"|(\\S+)").findAll(query)
+        .map { m -> m.groupValues[1].ifEmpty { m.groupValues[2] }.trim() }
+        .filter { it.isNotEmpty() }
+        .distinctBy { it.lowercase() }
+        .toList()
+
+@Composable
+private fun highlightStyle() = SpanStyle(background = Color(0xFFFFE082), color = Color.Black, fontWeight = FontWeight.SemiBold)
+
+/** The text with every occurrence of the search words marked (case doesn't matter). */
+private fun highlight(text: String, terms: List<String>, style: SpanStyle): AnnotatedString {
+    if (terms.isEmpty()) return AnnotatedString(text)
+    return buildAnnotatedString {
+        append(text)
+        for (term in terms) {
+            var at = text.indexOf(term, ignoreCase = true)
+            while (at >= 0) {
+                addStyle(style, at, at + term.length)
+                at = text.indexOf(term, at + term.length, ignoreCase = true)
+            }
+        }
+    }
+}
+
+/** Matches the card doesn't show itself, e.g. a line from an explored page. */
+@Composable
+private fun SnippetLines(snippets: List<Snippet>, terms: List<String>) {
+    val mark = highlightStyle()
+    snippets.forEach { s ->
+        Column(
+            Modifier.fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceVariant, CardDefaults.shape)
+                .padding(8.dp),
+        ) {
+            Text("Found in ${s.where.replaceFirstChar { it.lowercase() }}", style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(highlight(s.text, terms, mark), style = MaterialTheme.typography.bodySmall)
         }
     }
 }

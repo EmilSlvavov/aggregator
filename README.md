@@ -143,6 +143,21 @@ summaries, explored links, matches and pending push). A tiny tombstone (source, 
 being collected again by the next Classroom or website check, or by a chat notification that re-posts older
 messages. Tombstones are pruned after a year.
 
+## Searching a source (v0.5.1)
+
+Each source has a **search box** under the AI summary / Raw messages tabs. Type words: an item is shown
+when it contains all of them, upper or lower case, Cyrillic included. Put a phrase in quotes ("room 204")
+to keep the words together and in order. The search runs on the server over everything stored, not just
+the items loaded on screen.
+
+- **AI summary** searches the summaries, the original messages and the full text of explored pages.
+  A match the card doesn't show (inside a page, or in the original message) appears as a
+  "Found in …" line with the surrounding text.
+- **Raw messages** searches the messages and their authors, including messages the AI skipped.
+
+Matches are highlighted. While a search is on, **Clear all** is hidden; to delete just the results,
+hold one, tap **All**, then **Delete**.
+
 ## Several people on one server (v0.5)
 
 Each person has their own token and sees only their own chats, courses, websites, Google account,
