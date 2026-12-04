@@ -1,16 +1,14 @@
 """HTTP API used by the Android app (reached over Tailscale)."""
 
-import hmac
-import os
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
-from . import config, db, store, usage, worker
+from . import config, db, store, usage, users, worker
 
 
 @asynccontextmanager
@@ -22,13 +20,16 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="Aggregator API", version="0.2", lifespan=lifespan)
 
 
-def require_token(x_api_key: str = Header(default="")) -> None:
-    expected = os.environ["APP_API_TOKEN"]
-    if not hmac.compare_digest(x_api_key.encode(), expected.encode()):
+def current_user(x_api_key: str = Header(default="")) -> dict:
+    """Each person's token identifies them; everything below only sees that person's data."""
+    user = users.authenticate(x_api_key)
+    if user is None:
         raise HTTPException(status_code=401, detail="invalid API key")
+    return user
 
 
-auth = [Depends(require_token)]
+User = Annotated[dict, Depends(current_user)]
+auth = [Depends(current_user)]
 
 
 # ---------- models ----------
@@ -96,10 +97,17 @@ def app_config() -> dict:
     }
 
 
-@app.get("/jobs/stats", dependencies=auth)
-def job_stats() -> list[dict]:
+@app.get("/me")
+def me(user: User) -> dict:
+    """Who this token belongs to, and their weekly AI share."""
+    return {"name": user["name"], "is_admin": user["is_admin"], "week": usage.user_week(user)}
+
+
+@app.get("/jobs/stats")
+def job_stats(user: User) -> list[dict]:
     with db.pool().connection() as conn:
-        return conn.execute("SELECT status, count(*) AS n FROM jobs GROUP BY status").fetchall()
+        return conn.execute("SELECT status, count(*) AS n FROM jobs WHERE user_id = %s GROUP BY status",
+                            (user["id"],)).fetchall()
 
 
 # ---------- settings ----------
@@ -115,19 +123,24 @@ _LIMITS = {
 }
 
 
-@app.get("/usage", dependencies=auth)
-def get_usage(days: int = 7) -> dict:
-    """What the AI cost over the last N days (tokens, API-equivalent $), by source, purpose and day."""
-    return usage.summary(min(max(days, 1), 90))
+@app.get("/usage")
+def get_usage(user: User, days: int = 7) -> dict:
+    """Your AI use over the last N days (tokens, API-equivalent $), by source, purpose and day,
+    plus this week's share. The owner also sees everyone's week."""
+    result = usage.summary(min(max(days, 1), 90), user["id"])
+    result["week"] = usage.user_week(user)
+    if user["is_admin"]:
+        result["users"] = usage.all_users_week()
+    return result
 
 
-@app.get("/settings", dependencies=auth)
-def get_settings() -> dict:
-    return store.get_settings()
+@app.get("/settings")
+def get_settings(user: User) -> dict:
+    return store.get_settings(user["id"])
 
 
-@app.put("/settings", dependencies=auth)
-def put_settings(changes: dict[str, Any]) -> dict:
+@app.put("/settings")
+def put_settings(user: User, changes: dict[str, Any]) -> dict:
     clean: dict[str, Any] = {}
     for key, value in changes.items():
         default = store.DEFAULT_SETTINGS.get(key)
@@ -140,58 +153,65 @@ def put_settings(changes: dict[str, Any]) -> dict:
             clean[key] = max(low, min(high, int(value)))
         elif isinstance(default, list):
             clean[key] = sorted({str(v).strip().lower() for v in (value or []) if str(v).strip()})
-    return store.update_settings(clean)
+    return store.update_settings(user["id"], clean)
 
 
 # ---------- devices (push notifications) ----------
 
-@app.post("/devices", dependencies=auth, status_code=204)
-def register_device(device: DeviceIn) -> None:
-    with db.pool().connection() as conn:
+@app.post("/devices", status_code=204)
+def register_device(user: User, device: DeviceIn) -> None:
+    with db.pool().connection() as conn:  # a phone that switched accounts now belongs to the new one
         conn.execute(
-            """INSERT INTO devices (token) VALUES (%s)
-               ON CONFLICT (token) DO UPDATE SET last_seen_at = now()""",
-            (device.token,),
+            """INSERT INTO devices (token, user_id) VALUES (%s, %s)
+               ON CONFLICT (token) DO UPDATE SET last_seen_at = now(), user_id = EXCLUDED.user_id""",
+            (device.token, user["id"]),
         )
         conn.commit()
 
 
-@app.post("/devices/test", dependencies=auth)
-def test_push() -> dict:
+@app.post("/devices/test")
+def test_push(user: User) -> dict:
     if not config.fcm_enabled():
         raise HTTPException(400, "Push notifications are not configured on the server")
     from . import fcm
 
-    sent = fcm.send_to_all("Test notification", "Push notifications work.", {"source_id": "", "item_id": ""})
+    sent = fcm.send_to_user(user["id"], "Test notification", "Push notifications work.", {"source_id": "", "item_id": ""})
     return {"delivered": sent}
 
 
 # ---------- sources ----------
 
-@app.get("/sources", dependencies=auth)
-def list_sources() -> list[dict]:
+def _own_source(source_id: int, user: dict) -> dict:
+    source = store.get_source(source_id, user["id"])
+    if source is None:
+        raise HTTPException(404, "source not found")
+    return source
+
+
+@app.get("/sources")
+def list_sources(user: User) -> list[dict]:
     with db.pool().connection() as conn:
-        return conn.execute("SELECT * FROM sources ORDER BY kind, name").fetchall()
+        return conn.execute("SELECT * FROM sources WHERE user_id = %s ORDER BY kind, name", (user["id"],)).fetchall()
 
 
-@app.post("/sources", dependencies=auth, status_code=201)
-def create_source(src: SourceIn) -> dict:
+@app.post("/sources", status_code=201)
+def create_source(user: User, src: SourceIn) -> dict:
     with db.pool().connection() as conn:
         row = conn.execute(
-            """INSERT INTO sources (kind, external_ref, name, enabled, interest_profile, config)
-               VALUES (%s, %s, %s, %s, %s, %s)
-               ON CONFLICT (kind, external_ref) DO UPDATE
+            """INSERT INTO sources (user_id, kind, external_ref, name, enabled, interest_profile, config)
+               VALUES (%s, %s, %s, %s, %s, %s, %s)
+               ON CONFLICT (user_id, kind, external_ref) DO UPDATE
                  SET name = EXCLUDED.name, enabled = EXCLUDED.enabled,
                      interest_profile = EXCLUDED.interest_profile, config = EXCLUDED.config
                RETURNING *""",
-            (src.kind, src.external_ref, src.name, src.enabled, src.interest_profile, Jsonb(src.config)),
+            (user["id"], src.kind, src.external_ref, src.name, src.enabled, src.interest_profile, Jsonb(src.config)),
         ).fetchone()
         conn.commit()
         return row
 
 
-@app.patch("/sources/{source_id}", dependencies=auth)
-def update_source(source_id: int, patch: SourcePatch) -> dict:
+@app.patch("/sources/{source_id}")
+def update_source(user: User, source_id: int, patch: SourcePatch) -> dict:
     fields = patch.model_dump(exclude_none=True)
     if not fields:
         raise HTTPException(400, "nothing to update")
@@ -200,8 +220,8 @@ def update_source(source_id: int, patch: SourcePatch) -> dict:
     assignments = ", ".join(f"{name} = %s" for name in fields)  # names come from the model, not the client
     with db.pool().connection() as conn:
         row = conn.execute(
-            f"UPDATE sources SET {assignments} WHERE id = %s RETURNING *",
-            (*fields.values(), source_id),
+            f"UPDATE sources SET {assignments} WHERE id = %s AND user_id = %s RETURNING *",
+            (*fields.values(), source_id, user["id"]),
         ).fetchone()
         conn.commit()
     if not row:
@@ -211,19 +231,17 @@ def update_source(source_id: int, patch: SourcePatch) -> dict:
     return row
 
 
-@app.delete("/sources/{source_id}", dependencies=auth, status_code=204)
-def delete_source(source_id: int) -> None:
+@app.delete("/sources/{source_id}", status_code=204)
+def delete_source(user: User, source_id: int) -> None:
     with db.pool().connection() as conn:
-        conn.execute("DELETE FROM sources WHERE id = %s", (source_id,))
+        conn.execute("DELETE FROM sources WHERE id = %s AND user_id = %s", (source_id, user["id"]))
         conn.commit()
 
 
-@app.post("/sources/{source_id}/sync", dependencies=auth, status_code=202)
-def sync_source(source_id: int, full: bool = False) -> dict:
+@app.post("/sources/{source_id}/sync", status_code=202)
+def sync_source(user: User, source_id: int, full: bool = False) -> dict:
     """Manual 'check now' (full=true: import all posts, no date limit). Chats update by themselves."""
-    source = store.get_source(source_id)
-    if source is None:
-        raise HTTPException(404, "source not found")
+    source = _own_source(source_id, user)
     if source["kind"] not in ("classroom", "website"):
         return {"status": "automatic", "reason": "chat messages arrive automatically from the phone"}
     if not source["enabled"]:
@@ -253,8 +271,8 @@ class CapturePageIn(BaseModel):
     html: str = Field(max_length=10_000_000)
 
 
-@app.post("/websites", dependencies=auth, status_code=201)
-def add_website(body: WebsiteIn) -> dict:
+@app.post("/websites", status_code=201)
+def add_website(user: User, body: WebsiteIn) -> dict:
     """Watch a website's news. Checks whether the server may read it, or whether the phone must."""
     from . import websites
 
@@ -270,11 +288,12 @@ def add_website(body: WebsiteIn) -> dict:
     config_ = {"start_url": url, "mode": mode, "capture_url": adapter.capture_url, "adapter": adapter.name}
     with db.pool().connection() as conn:
         row = conn.execute(
-            """INSERT INTO sources (kind, external_ref, name, enabled, interest_profile, config)
-               VALUES ('website', %s, %s, TRUE, %s, %s)
-               ON CONFLICT (kind, external_ref) DO UPDATE SET enabled = TRUE, config = sources.config || EXCLUDED.config
+            """INSERT INTO sources (user_id, kind, external_ref, name, enabled, interest_profile, config)
+               VALUES (%s, 'website', %s, %s, TRUE, %s, %s)
+               ON CONFLICT (user_id, kind, external_ref)
+                 DO UPDATE SET enabled = TRUE, config = sources.config || EXCLUDED.config
                RETURNING *""",
-            (ref, body.name or adapter.display_name(), body.interest_profile, Jsonb(config_)),
+            (user["id"], ref, body.name or adapter.display_name(), body.interest_profile, Jsonb(config_)),
         ).fetchone()
         conn.commit()
     if mode == "server":
@@ -285,8 +304,8 @@ def add_website(body: WebsiteIn) -> dict:
     return {**store.get_source(row["id"]), "note": note}
 
 
-def _website_source(source_id: int) -> dict:
-    source = store.get_source(source_id)
+def _website_source(source_id: int, user: dict) -> dict:
+    source = store.get_source(source_id, user["id"])
     if source is None or source["kind"] != "website":
         raise HTTPException(404, "website source not found")
     if not source["enabled"]:
@@ -294,12 +313,12 @@ def _website_source(source_id: int) -> dict:
     return source
 
 
-@app.post("/sources/{source_id}/capture/list", dependencies=auth)
-def capture_list(source_id: int, body: CaptureListIn) -> dict:
+@app.post("/sources/{source_id}/capture/list")
+def capture_list(user: User, source_id: int, body: CaptureListIn) -> dict:
     """The phone sends the news page it has open; the server answers which posts to open next."""
     from . import websites
 
-    source = _website_source(source_id)
+    source = _website_source(source_id, user)
     adapter = websites.adapter_for_source(source)
     if websites.looks_like_challenge(403, body.html):
         return {"ready": False, "fetch": [], "reason": "the page is still showing the site's check"}
@@ -318,12 +337,12 @@ def capture_list(source_id: int, body: CaptureListIn) -> dict:
             "fetch": [{**p.as_dict(), "backfill": backfill} for p in to_read]}
 
 
-@app.post("/sources/{source_id}/capture/page", dependencies=auth)
-def capture_page(source_id: int, body: CapturePageIn) -> dict:
+@app.post("/sources/{source_id}/capture/page")
+def capture_page(user: User, source_id: int, body: CapturePageIn) -> dict:
     """One post page the phone opened, as HTML. Stored and queued for the AI."""
     from . import websites
 
-    source = _website_source(source_id)
+    source = _website_source(source_id, user)
     adapter = websites.adapter_for_source(source)
     p = body.post
     if not p.get("external_id") or not p.get("url"):
@@ -341,13 +360,11 @@ def capture_page(source_id: int, body: CapturePageIn) -> dict:
     return {"status": status}
 
 
-@app.post("/sources/{source_id}/reanalyze", dependencies=auth, status_code=202)
-def reanalyze_source(source_id: int, hours: int = 24) -> dict:
+@app.post("/sources/{source_id}/reanalyze", status_code=202)
+def reanalyze_source(user: User, source_id: int, hours: int = 24) -> dict:
     """Run the AI again over this source's recent items (oldest first, so replies see the
     new verdicts of the questions before them). Already-notified items don't push again."""
-    source = store.get_source(source_id)
-    if source is None:
-        raise HTTPException(404, "source not found")
+    source = _own_source(source_id, user)
     if not source["enabled"]:
         raise HTTPException(400, "turn the source on first")
     hours = min(max(hours, 1), 24 * 30)
@@ -364,8 +381,8 @@ def reanalyze_source(source_id: int, hours: int = 24) -> dict:
     return {"status": "queued", "items": queued}
 
 
-@app.post("/ingest", dependencies=auth, status_code=202)
-def ingest(item: IngestIn) -> dict:
+@app.post("/ingest", status_code=202)
+def ingest(user: User, item: IngestIn) -> dict:
     """Receives one collected item (e.g. a Messenger notification from the phone).
 
     Unknown sources are registered as *disabled* with no content stored, so you can
@@ -373,14 +390,14 @@ def ingest(item: IngestIn) -> dict:
     """
     with db.pool().connection() as conn:
         source = conn.execute(
-            "SELECT * FROM sources WHERE kind = %s AND external_ref = %s",
-            (item.source_kind, item.source_ref),
+            "SELECT * FROM sources WHERE user_id = %s AND kind = %s AND external_ref = %s",
+            (user["id"], item.source_kind, item.source_ref),
         ).fetchone()
         if source is None:
             conn.execute(
-                """INSERT INTO sources (kind, external_ref, name, enabled)
-                   VALUES (%s, %s, %s, FALSE) ON CONFLICT DO NOTHING""",
-                (item.source_kind, item.source_ref, item.source_name or item.source_ref),
+                """INSERT INTO sources (user_id, kind, external_ref, name, enabled)
+                   VALUES (%s, %s, %s, %s, FALSE) ON CONFLICT DO NOTHING""",
+                (user["id"], item.source_kind, item.source_ref, item.source_name or item.source_ref),
             )
             conn.commit()
             return {"status": "ignored", "reason": "new source registered as disabled"}
@@ -393,9 +410,10 @@ def ingest(item: IngestIn) -> dict:
     return {"status": status, "raw_item_id": raw_id}
 
 
-@app.get("/sources/{source_id}/items", dependencies=auth)
-def source_items(source_id: int, limit: int = 50, relevant_only: bool = False) -> list[dict]:
+@app.get("/sources/{source_id}/items")
+def source_items(user: User, source_id: int, limit: int = 50, relevant_only: bool = False) -> list[dict]:
     """Raw items with latest triage, extraction, explored links and matches in other sources."""
+    _own_source(source_id, user)
     with db.pool().connection() as conn:
         return conn.execute(
             """SELECT r.id, r.source_id, r.external_id, r.author, r.published_at, r.collected_at,
@@ -419,7 +437,7 @@ def source_items(source_id: int, limit: int = 50, relevant_only: bool = False) -
                                             ORDER BY a.created_at DESC LIMIT 1)))
                           FROM item_links il
                           JOIN raw_items o ON o.id = CASE WHEN il.item_id = r.id THEN il.other_item_id ELSE il.item_id END
-                          JOIN sources s2 ON s2.id = o.source_id
+                          JOIN sources s2 ON s2.id = o.source_id AND s2.user_id = %s
                          WHERE il.item_id = r.id OR il.other_item_id = r.id), '[]'::json) AS related
                  FROM raw_items r
                  LEFT JOIN LATERAL (SELECT result, created_at FROM analyses
@@ -434,7 +452,7 @@ def source_items(source_id: int, limit: int = 50, relevant_only: bool = False) -
                   AND (NOT %s OR (t.result->>'relevant')::boolean)
                 ORDER BY COALESCE(r.published_at, r.collected_at) DESC
                 LIMIT %s""",
-            (source_id, relevant_only, min(max(limit, 1), 500)),
+            (user["id"], source_id, relevant_only, min(max(limit, 1), 500)),
         ).fetchall()
 
 
@@ -444,24 +462,24 @@ class ItemIds(BaseModel):
     ids: list[int] = Field(max_length=100_000)
 
 
-@app.post("/items/delete", dependencies=auth)
-def delete_items(body: ItemIds) -> dict:
+@app.post("/items/delete")
+def delete_items(user: User, body: ItemIds) -> dict:
     """Delete items (and their summaries, explored links, matches). Undo with /items/restore
     within about a minute; after that they are gone and won't be collected again."""
-    return {"ids": store.delete_items(body.ids), "undo_seconds": store.DELETE_GRACE_SECONDS}
+    return {"ids": store.delete_items(user["id"], body.ids), "undo_seconds": store.DELETE_GRACE_SECONDS}
 
 
-@app.post("/items/restore", dependencies=auth)
-def restore_items(body: ItemIds) -> dict:
-    return {"restored": store.restore_items(body.ids)}
+@app.post("/items/restore")
+def restore_items(user: User, body: ItemIds) -> dict:
+    return {"restored": store.restore_items(user["id"], body.ids)}
 
 
-@app.post("/items/clear", dependencies=auth)
-def clear_items(source_id: int | None = None) -> dict:
-    """Delete every item of one source (?source_id=) or of all sources. Sources and settings stay."""
-    if source_id is not None and store.get_source(source_id) is None:
-        raise HTTPException(404, "source not found")
-    return {"ids": store.clear_items(source_id), "undo_seconds": store.DELETE_GRACE_SECONDS}
+@app.post("/items/clear")
+def clear_items(user: User, source_id: int | None = None) -> dict:
+    """Delete every item of one source (?source_id=) or of all your sources. Sources and settings stay."""
+    if source_id is not None:
+        _own_source(source_id, user)
+    return {"ids": store.clear_items(user["id"], source_id), "undo_seconds": store.DELETE_GRACE_SECONDS}
 
 
 # ---------- Google Classroom ----------
@@ -474,58 +492,64 @@ def _google():
     return google_api
 
 
-@app.get("/google/accounts", dependencies=auth)
-def google_accounts() -> list[dict]:
+@app.get("/google/accounts")
+def google_accounts(user: User) -> list[dict]:
     with db.pool().connection() as conn:
         return conn.execute(
-            "SELECT id, email, status, last_polled_at, created_at FROM google_accounts ORDER BY id").fetchall()
+            """SELECT id, email, status, last_polled_at, created_at FROM google_accounts
+                WHERE user_id = %s ORDER BY id""", (user["id"],)).fetchall()
 
 
-@app.post("/google/connect", dependencies=auth)
-def google_connect(body: GoogleConnectIn) -> dict:
+@app.post("/google/connect")
+def google_connect(user: User, body: GoogleConnectIn) -> dict:
     google_api = _google()
     try:
-        return google_api.exchange_code(body.server_auth_code)
+        return google_api.exchange_code(body.server_auth_code, user["id"])
     except RuntimeError as exc:
         raise HTTPException(400, str(exc)) from exc
     except Exception as exc:  # show the real cause on the phone instead of a bare 500
         raise HTTPException(500, f"{type(exc).__name__}: {exc}") from exc
 
 
-@app.delete("/google/accounts/{account_id}", dependencies=auth, status_code=204)
-def google_disconnect(account_id: int) -> None:
+@app.delete("/google/accounts/{account_id}", status_code=204)
+def google_disconnect(user: User, account_id: int) -> None:
     with db.pool().connection() as conn:
         conn.execute(
-            "UPDATE sources SET enabled = FALSE WHERE kind = 'classroom' AND (config->>'account_id')::bigint = %s",
-            (account_id,),
+            """UPDATE sources SET enabled = FALSE
+                WHERE kind = 'classroom' AND user_id = %s AND (config->>'account_id')::bigint = %s""",
+            (user["id"], account_id),
         )
-        conn.execute("DELETE FROM google_accounts WHERE id = %s", (account_id,))
+        conn.execute("DELETE FROM google_accounts WHERE id = %s AND user_id = %s", (account_id, user["id"]))
         conn.commit()
 
 
-@app.get("/google/courses", dependencies=auth)
-def google_courses() -> list[dict]:
+@app.get("/google/courses")
+def google_courses(user: User) -> list[dict]:
     google_api = _google()
     try:
-        return google_api.list_courses()
+        return google_api.list_courses(user["id"])
     except google_api.GoogleAuthError as exc:
         raise HTTPException(401, str(exc)) from exc
     except Exception as exc:  # surface Google errors (e.g. blocked by the university admin) to the app
         raise HTTPException(502, f"Google Classroom error: {exc}") from exc
 
 
-@app.post("/classroom/courses", dependencies=auth, status_code=201)
-def add_course(course: CourseIn) -> dict:
+@app.post("/classroom/courses", status_code=201)
+def add_course(user: User, course: CourseIn) -> dict:
     """Opt a Classroom course in: creates an enabled source and fetches it right away."""
     _google()
     with db.pool().connection() as conn:
+        if not conn.execute("SELECT 1 FROM google_accounts WHERE id = %s AND user_id = %s",
+                            (course.account_id, user["id"])).fetchone():
+            raise HTTPException(404, "Google account not found")
         row = conn.execute(
-            """INSERT INTO sources (kind, external_ref, name, enabled, interest_profile, config)
-               VALUES ('classroom', %s, %s, TRUE, %s, %s)
-               ON CONFLICT (kind, external_ref) DO UPDATE SET enabled = TRUE, name = EXCLUDED.name,
+            """INSERT INTO sources (user_id, kind, external_ref, name, enabled, interest_profile, config)
+               VALUES (%s, 'classroom', %s, %s, TRUE, %s, %s)
+               ON CONFLICT (user_id, kind, external_ref) DO UPDATE SET enabled = TRUE, name = EXCLUDED.name,
                     config = EXCLUDED.config
                RETURNING *""",
-            (course.course_id, course.name, course.interest_profile, Jsonb({"account_id": course.account_id})),
+            (user["id"], course.course_id, course.name, course.interest_profile,
+             Jsonb({"account_id": course.account_id})),
         ).fetchone()
         conn.commit()
     store.enqueue("sync_classroom", {"source_id": row["id"]}, unique=True)

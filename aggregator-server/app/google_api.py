@@ -31,8 +31,8 @@ class GoogleAuthError(RuntimeError):
 
 # ---------- auth ----------
 
-def exchange_code(server_auth_code: str) -> dict:
-    """Exchange the phone's one-time code; returns {email, id}."""
+def exchange_code(server_auth_code: str, user_id: int) -> dict:
+    """Exchange the phone's one-time code for one user's account; returns {email, id}."""
     if not config.google_enabled():
         raise RuntimeError("Google is not configured on the server (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET)")
     resp = requests.post(TOKEN_URL, data={
@@ -57,12 +57,12 @@ def exchange_code(server_auth_code: str) -> dict:
     encrypted = config.fernet().encrypt(refresh.encode()).decode()
     with db.pool().connection() as conn:
         row = conn.execute(
-            """INSERT INTO google_accounts (email, refresh_token_enc, scopes, gmail_history_id, status)
-               VALUES (%s, %s, %s, %s, 'ok')
-               ON CONFLICT (email) DO UPDATE SET refresh_token_enc = EXCLUDED.refresh_token_enc,
+            """INSERT INTO google_accounts (user_id, email, refresh_token_enc, scopes, gmail_history_id, status)
+               VALUES (%s, %s, %s, %s, %s, 'ok')
+               ON CONFLICT (user_id, email) DO UPDATE SET refresh_token_enc = EXCLUDED.refresh_token_enc,
                     scopes = EXCLUDED.scopes, gmail_history_id = EXCLUDED.gmail_history_id, status = 'ok'
                RETURNING id, email""",
-            (email, encrypted, data.get("scope", ""), profile.get("historyId")),
+            (user_id, email, encrypted, data.get("scope", ""), profile.get("historyId")),
         ).fetchone()
         conn.commit()
     with _tokens_lock:
@@ -124,12 +124,13 @@ def _get(account_id: int, url: str, params: dict | None = None) -> dict:
 
 # ---------- Classroom ----------
 
-def list_courses() -> list[dict]:
-    """Active courses across all connected accounts."""
+def list_courses(user_id: int) -> list[dict]:
+    """Active courses across one user's connected accounts."""
     with db.pool().connection() as conn:
-        accounts = conn.execute("SELECT id, email FROM google_accounts ORDER BY id").fetchall()
+        accounts = conn.execute("SELECT id, email FROM google_accounts WHERE user_id = %s ORDER BY id",
+                                (user_id,)).fetchall()
         added = {r["external_ref"]: r["id"] for r in conn.execute(
-            "SELECT id, external_ref FROM sources WHERE kind = 'classroom'").fetchall()}
+            "SELECT id, external_ref FROM sources WHERE kind = 'classroom' AND user_id = %s", (user_id,)).fetchall()}
     courses = []
     for acc in accounts:
         page = None
@@ -217,7 +218,7 @@ def sync_course(source_id: int, full: bool = False) -> int:
         return 0
     account_id = int(source["config"].get("account_id", 0))
     course_id = source["external_ref"]
-    backfill_days = int(store.get_settings()["classroom_backfill_days"])
+    backfill_days = int(store.get_settings(source["user_id"])["classroom_backfill_days"])
     since = None if full else source["created_at"] - timedelta(days=backfill_days)
     names: dict[str, str | None] = {}
 
@@ -427,7 +428,8 @@ def _save_history(account_id: int, history_id: str) -> None:
 def classroom_sources_for(account_id: int) -> list[int]:
     with db.pool().connection() as conn:
         rows = conn.execute(
-            "SELECT id FROM sources WHERE kind = 'classroom' AND enabled AND (config->>'account_id')::bigint = %s",
+            """SELECT s.id FROM sources s JOIN google_accounts g ON g.id = (s.config->>'account_id')::bigint
+                WHERE s.kind = 'classroom' AND s.enabled AND g.id = %s AND s.user_id = g.user_id""",
             (account_id,),
         ).fetchall()
     return [r["id"] for r in rows]

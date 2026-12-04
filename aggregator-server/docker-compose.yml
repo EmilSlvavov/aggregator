@@ -48,6 +48,9 @@ services:
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      CLAUDE_WEEKLY_LIMIT_USD: ${CLAUDE_WEEKLY_LIMIT_USD:-50}
+      AI_WEEK_RESET: ${AI_WEEK_RESET:-mon 00:00}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Europe/Sofia}
     volumes:
       - ./secrets:/run/app-secrets:ro
       - app-data:/data
@@ -66,9 +69,13 @@ services:
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:?set CLAUDE_CODE_OAUTH_TOKEN in .env}
       TRIAGE_MODEL: ${TRIAGE_MODEL:-haiku}
       EXTRACT_MODEL: ${EXTRACT_MODEL:-sonnet}
+      AI_PARALLEL: ${AI_PARALLEL:-2}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      CLAUDE_WEEKLY_LIMIT_USD: ${CLAUDE_WEEKLY_LIMIT_USD:-50}
+      AI_WEEK_RESET: ${AI_WEEK_RESET:-mon 00:00}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Europe/Sofia}
     volumes:
       - ./secrets:/run/app-secrets:ro
       - app-data:/data

@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import app.aggregator.listener.upload.ServerClient
 import app.aggregator.listener.upload.UsageRow
 import app.aggregator.listener.upload.UsageSummary
+import app.aggregator.listener.upload.WeekShare
 import app.aggregator.listener.upload.describe
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -75,6 +76,17 @@ fun UsageCard() {
             val s = summary
             if (s == null && error == null) Text("Loading…", style = MaterialTheme.typography.bodySmall)
             if (s != null) {
+                s.week?.let { WeekLine(it) }
+                if (s.users.size > 1) {
+                    Text("Everyone this week", style = MaterialTheme.typography.labelMedium)
+                    s.users.forEach { u ->
+                        val cap = u.week.capUsd?.let { " of ${money(it)}" } ?: " · no cap"
+                        Text(
+                            "${u.name}: ${money(u.week.spentUsd)}$cap" + if (u.week.paused) " · paused" else "",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
                 Text(
                     "${money(s.costUsd)} · ${s.calls} AI calls · ${tokens(s.inputTokens)} tokens in, ${tokens(s.outputTokens)} out",
                     fontWeight = FontWeight.SemiBold,
@@ -87,13 +99,41 @@ fun UsageCard() {
                 }
             }
             Text(
-                "Dollars are API-equivalent cost: how heavily the calls count against your Claude Pro limit, not a bill. " +
+                "Dollars are API-equivalent cost: how heavily the calls count against the Claude plan's limit, not a bill. " +
                     "Anthropic doesn't publish how big the weekly limit is, so compare with Claude's usage page. " +
                     "Grades and duplicates use no AI.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+    }
+}
+
+/** This week's AI use against the person's weekly share. */
+@Composable
+private fun WeekLine(w: WeekShare) {
+    val cap = w.capUsd
+    if (cap == null) {
+        Text("This week: ${money(w.spentUsd)} (no weekly cap) · week resets ${w.resetsLabel}",
+            style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    val pct = if (cap > 0) (w.spentUsd / cap).coerceIn(0.0, 1.0) else 1.0
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            if (w.paused) "AI paused until ${w.resetsLabel}: this week's share is used up"
+            else "Your weekly AI share: ${money(w.spentUsd)} of ${money(cap)} (${(pct * 100).toInt()}%)",
+            fontWeight = FontWeight.SemiBold,
+            color = if (w.paused) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+        )
+        LinearProgressIndicator(progress = { pct.toFloat() }, modifier = Modifier.fillMaxWidth(), drawStopIndicator = {})
+        Text(
+            if (w.paused) "Messages, posts and grades are still collected and readable; summaries and alerts resume then."
+            else "${w.capPercent?.let { String.format(Locale.US, "%.0f", it) }}% of the shared Claude plan (estimated). " +
+                "Resets ${w.resetsLabel}.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

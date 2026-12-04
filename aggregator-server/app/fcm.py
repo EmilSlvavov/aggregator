@@ -26,14 +26,14 @@ def _bearer() -> str:
         return _creds.token
 
 
-def send_to_all(title: str, body: str, data: dict[str, str]) -> int:
-    """Send a data message to every registered phone. Returns how many were delivered."""
+def send_to_user(user_id: int, title: str, body: str, data: dict[str, str]) -> int:
+    """Send a data message to every phone of one user. Returns how many were delivered."""
     if not config.fcm_enabled():
         return 0
     options = config.firebase_client_options()
     url = f"https://fcm.googleapis.com/v1/projects/{options['project_id']}/messages:send"
     with db.pool().connection() as conn:
-        tokens = [r["token"] for r in conn.execute("SELECT token FROM devices").fetchall()]
+        tokens = [r["token"] for r in conn.execute("SELECT token FROM devices WHERE user_id = %s", (user_id,)).fetchall()]
     delivered = 0
     for token in tokens:
         message = {

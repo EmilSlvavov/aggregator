@@ -26,42 +26,52 @@ def content_hash(text: str) -> str:
     return hashlib.sha256(" ".join(text.split()).lower().encode()).hexdigest()
 
 
-def get_settings() -> dict:
+def get_settings(user_id: int) -> dict:
     with db.pool().connection() as conn:
-        rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
+        rows = conn.execute("SELECT key, value FROM user_settings WHERE user_id = %s", (user_id,)).fetchall()
     merged = dict(DEFAULT_SETTINGS)
     merged.update({r["key"]: r["value"] for r in rows if r["key"] in DEFAULT_SETTINGS})
     return merged
 
 
-def update_settings(changes: dict) -> dict:
+def update_settings(user_id: int, changes: dict) -> dict:
     with db.pool().connection() as conn:
         for key, value in changes.items():
             if key not in DEFAULT_SETTINGS:
                 continue
             conn.execute(
-                """INSERT INTO app_settings (key, value) VALUES (%s, %s)
-                   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value""",
-                (key, Jsonb(value)),
+                """INSERT INTO user_settings (user_id, key, value) VALUES (%s, %s, %s)
+                   ON CONFLICT (user_id, key) DO UPDATE SET value = EXCLUDED.value""",
+                (user_id, key, Jsonb(value)),
             )
         conn.commit()
-    return get_settings()
+    return get_settings(user_id)
+
+
+# The user a job belongs to, worked out from its payload (fair turns and weekly caps use it).
+_JOB_OWNER = """COALESCE(
+    (SELECT user_id FROM sources WHERE id = (%(p)s::jsonb->>'source_id')::bigint),
+    (SELECT s.user_id FROM raw_items r JOIN sources s ON s.id = r.source_id
+      WHERE r.id = (%(p)s::jsonb->>'raw_item_id')::bigint),
+    (SELECT s.user_id FROM linked_resources l JOIN raw_items r ON r.id = l.raw_item_id
+       JOIN sources s ON s.id = r.source_id WHERE l.id = (%(p)s::jsonb->>'resource_id')::bigint),
+    (SELECT user_id FROM google_accounts WHERE id = (%(p)s::jsonb->>'account_id')::bigint))"""
 
 
 def enqueue(kind: str, payload: dict, *, unique: bool = False, conn=None) -> bool:
     """Queue a job. With unique=True, skip if an identical job is already queued or running."""
-    sql_unique = """INSERT INTO jobs (kind, payload)
-                    SELECT %s, %s
-                    WHERE NOT EXISTS (SELECT 1 FROM jobs
-                                       WHERE kind = %s AND payload = %s AND status IN ('queued', 'running'))
-                    RETURNING id"""
-    params = (kind, Jsonb(payload), kind, Jsonb(payload))
+    params = {"k": kind, "p": Jsonb(payload)}
+    if unique:
+        sql = f"""INSERT INTO jobs (kind, payload, user_id)
+                  SELECT %(k)s, %(p)s, {_JOB_OWNER}
+                  WHERE NOT EXISTS (SELECT 1 FROM jobs
+                                     WHERE kind = %(k)s AND payload = %(p)s AND status IN ('queued', 'running'))
+                  RETURNING id"""
+    else:
+        sql = f"INSERT INTO jobs (kind, payload, user_id) VALUES (%(k)s, %(p)s, {_JOB_OWNER}) RETURNING id"
 
     def run(c):
-        if unique:
-            return c.execute(sql_unique, params).fetchone() is not None
-        c.execute("INSERT INTO jobs (kind, payload) VALUES (%s, %s)", (kind, Jsonb(payload)))
-        return True
+        return c.execute(sql, params).fetchone() is not None
 
     if conn is not None:
         return run(conn)
@@ -156,43 +166,47 @@ def known_external_ids(source_id: int, external_ids: list[str]) -> set[str]:
 DELETE_GRACE_SECONDS = 60  # deleted items can be restored this long, then they are purged
 
 
-def delete_items(ids: list[int]) -> list[int]:
+_OWN = "source_id IN (SELECT id FROM sources WHERE user_id = %(u)s)"
+
+
+def delete_items(user_id: int, ids: list[int]) -> list[int]:
     """Hide items now; purge_deleted() removes them for good after the grace period."""
     if not ids:
         return []
     with db.pool().connection() as conn:
         rows = conn.execute(
-            "UPDATE raw_items SET deleted_at = now() WHERE id = ANY(%s) AND deleted_at IS NULL RETURNING id",
-            (ids,),
+            f"""UPDATE raw_items SET deleted_at = now()
+                 WHERE id = ANY(%(ids)s) AND deleted_at IS NULL AND {_OWN} RETURNING id""",
+            {"ids": ids, "u": user_id},
         ).fetchall()
         conn.commit()
     return [r["id"] for r in rows]
 
 
-def clear_items(source_id: int | None) -> list[int]:
-    """Delete every item of one source, or of all sources (None)."""
+def clear_items(user_id: int, source_id: int | None) -> list[int]:
+    """Delete every item of one of the user's sources, or of all their sources (None)."""
     with db.pool().connection() as conn:
         rows = conn.execute(
-            """UPDATE raw_items SET deleted_at = now()
-                WHERE deleted_at IS NULL AND (%(s)s::bigint IS NULL OR source_id = %(s)s)
-                RETURNING id""",
-            {"s": source_id},
+            f"""UPDATE raw_items SET deleted_at = now()
+                 WHERE deleted_at IS NULL AND (%(s)s::bigint IS NULL OR source_id = %(s)s) AND {_OWN}
+                 RETURNING id""",
+            {"s": source_id, "u": user_id},
         ).fetchall()
         conn.commit()
     return [r["id"] for r in rows]
 
 
-def restore_items(ids: list[int]) -> int:
+def restore_items(user_id: int, ids: list[int]) -> int:
     """Undo a delete that hasn't been purged yet. Items whose analysis was skipped meanwhile are re-queued."""
     if not ids:
         return 0
     with db.pool().connection() as conn:
         rows = conn.execute(
-            """UPDATE raw_items r SET deleted_at = NULL
-                WHERE id = ANY(%s) AND deleted_at IS NOT NULL
-                RETURNING id, metadata,
-                          EXISTS (SELECT 1 FROM analyses a WHERE a.raw_item_id = r.id) AS analysed""",
-            (ids,),
+            f"""UPDATE raw_items r SET deleted_at = NULL
+                 WHERE id = ANY(%(ids)s) AND deleted_at IS NOT NULL AND {_OWN}
+                 RETURNING id, metadata,
+                           EXISTS (SELECT 1 FROM analyses a WHERE a.raw_item_id = r.id) AS analysed""",
+            {"ids": ids, "u": user_id},
         ).fetchall()
         for r in rows:
             if not r["analysed"] and not (r["metadata"] or {}).get("prefiltered"):
@@ -230,9 +244,11 @@ def update_source_config(source_id: int, changes: dict) -> None:
         conn.commit()
 
 
-def get_source(source_id: int) -> dict | None:
+def get_source(source_id: int, user_id: int | None = None) -> dict | None:
+    """A source by id; with user_id, only if it belongs to that user."""
     with db.pool().connection() as conn:
-        return conn.execute("SELECT * FROM sources WHERE id = %s", (source_id,)).fetchone()
+        return conn.execute("SELECT * FROM sources WHERE id = %s AND (%s::bigint IS NULL OR user_id = %s)",
+                            (source_id, user_id, user_id)).fetchone()
 
 
 def set_source_status(source_id: int, status: str) -> None:

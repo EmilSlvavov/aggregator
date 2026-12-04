@@ -14,7 +14,7 @@ def pool() -> ConnectionPool:
         _pool = ConnectionPool(
             os.environ["DATABASE_URL"],
             min_size=1,
-            max_size=5,
+            max_size=12,  # api requests, or the worker's AI slots + I/O lane
             kwargs={"row_factory": dict_row},
             open=True,
         )
@@ -27,6 +27,9 @@ def init_schema() -> None:
         conn.execute("SELECT pg_advisory_lock(%s)", (_SCHEMA_LOCK_ID,))
         try:
             conn.execute(sql)
+            from . import users
+
+            users.bootstrap(conn)
             conn.commit()
         finally:
             conn.execute("SELECT pg_advisory_unlock(%s)", (_SCHEMA_LOCK_ID,))
