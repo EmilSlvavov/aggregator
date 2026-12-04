@@ -1,5 +1,7 @@
 package app.aggregator.listener.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -69,6 +71,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import app.aggregator.listener.capture.ChatLinks
 import app.aggregator.listener.upload.Item
 import app.aggregator.listener.upload.Snippet
 import app.aggregator.listener.upload.ServerClient
@@ -151,6 +154,32 @@ fun ChatDetailScreen(initial: Source, onBack: () -> Unit, onCapture: (Source) ->
 
     fun toggle(id: Long) {
         selected = if (id in selected) selected - id else selected + id
+    }
+
+    /** Opens where the item came from: the chat, the Classroom post or assignment, the web page. */
+    fun openOrigin(item: Item) {
+        fun tell(text: String) = scope.launch {
+            snackbar.currentSnackbarData?.dismiss()
+            snackbar.showSnackbar(text, duration = SnackbarDuration.Long)
+        }
+        val url = item.url?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        if (url != null) {
+            val opened = runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
+            }
+            if (opened.isFailure) tell("No app on this phone can open $url")
+            return
+        }
+        if (!ChatLinks.isChat(source.kind)) return
+        val app = kindLabel(source.kind)
+        when (ChatLinks.open(context, source.kind, source.externalRef)) {
+            ChatLinks.Opened.CHAT -> {}
+            ChatLinks.Opened.APP -> tell(
+                "Opened $app at its chat list. \"${source.name}\" opens directly once it has shown a " +
+                    "notification since the phone was restarted.",
+            )
+            ChatLinks.Opened.NOT_INSTALLED -> tell("$app isn't installed on this phone.")
+        }
     }
 
     LaunchedEffect(reloadKey, mode, activeQuery) {
@@ -329,7 +358,7 @@ fun ChatDetailScreen(initial: Source, onBack: () -> Unit, onCapture: (Source) ->
                 if (visible.isNotEmpty() && !selecting) {
                     item {
                         Text(
-                            "Swipe an item sideways to delete it. Hold one to select several.",
+                            "Tap an item to open where it came from. Swipe it sideways to delete it, hold it to select several.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -354,7 +383,8 @@ fun ChatDetailScreen(initial: Source, onBack: () -> Unit, onCapture: (Source) ->
                                 selected = item.id in selected,
                                 onToggle = { toggle(item.id) },
                                 onDelete = { deleteWithUndo(setOf(item.id)) { it.deleteItems(listOf(item.id)) } },
-                            ) { SummaryCard(item, selecting, item.id in selected, terms) }
+                                onOpen = openLabel(source, item)?.let { { openOrigin(item) } },
+                            ) { SummaryCard(item, selecting, item.id in selected, terms, openLabel(source, item)) }
                         }
                     }
                     ViewMode.RAW -> {
@@ -365,7 +395,8 @@ fun ChatDetailScreen(initial: Source, onBack: () -> Unit, onCapture: (Source) ->
                                 selected = item.id in selected,
                                 onToggle = { toggle(item.id) },
                                 onDelete = { deleteWithUndo(setOf(item.id)) { it.deleteItems(listOf(item.id)) } },
-                            ) { RawCard(item, selecting, item.id in selected, terms) }
+                                onOpen = openLabel(source, item)?.let { { openOrigin(item) } },
+                            ) { RawCard(item, selecting, item.id in selected, terms, openLabel(source, item)) }
                         }
                     }
                 }
@@ -517,9 +548,21 @@ private fun InterestsDialog(current: String, onDismiss: () -> Unit, onSave: (Str
     )
 }
 
+/** What tapping an item opens, or null when there's nothing to open. */
+private fun openLabel(source: Source, item: Item): String? {
+    val url = item.url?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+    return when {
+        url != null && Uri.parse(url).host.orEmpty().endsWith("classroom.google.com") -> "Open in Classroom"
+        url != null && source.kind == "website" -> "Open the page"
+        url != null -> "Open the original"
+        ChatLinks.isChat(source.kind) -> "Open the chat in ${kindLabel(source.kind)}"
+        else -> null
+    }
+}
+
 /**
- * Wraps an item card: swipe it left or right to delete, hold it to start selecting,
- * and while selecting, a tap toggles it.
+ * Wraps an item card: tap it to open where it came from, swipe it left or right to delete,
+ * hold it to start selecting, and while selecting, a tap toggles it.
  */
 @Composable
 private fun DeletableItem(
@@ -527,6 +570,7 @@ private fun DeletableItem(
     selected: Boolean,
     onToggle: () -> Unit,
     onDelete: () -> Unit,
+    onOpen: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
@@ -550,7 +594,7 @@ private fun DeletableItem(
     ) {
         Box(
             Modifier.combinedClickable(
-                onClick = { if (selecting) onToggle() },
+                onClick = { if (selecting) onToggle() else onOpen?.invoke() },
                 onLongClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     onToggle()
@@ -570,7 +614,13 @@ private fun selectedColors(selected: Boolean, normal: Color) =
     CardDefaults.cardColors(containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer else normal)
 
 @Composable
-private fun SummaryCard(item: Item, selecting: Boolean = false, selected: Boolean = false, terms: List<String> = emptyList()) {
+private fun SummaryCard(
+    item: Item,
+    selecting: Boolean = false,
+    selected: Boolean = false,
+    terms: List<String> = emptyList(),
+    openLabel: String? = null,
+) {
     val e = item.extraction ?: return
     val mark = highlightStyle()
     val uriHandler = LocalUriHandler.current
@@ -654,8 +704,21 @@ private fun SummaryCard(item: Item, selecting: Boolean = false, selected: Boolea
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            OpenHint(openLabel, selecting)
         }
     }
+}
+
+/** The last line of a card: tells that a tap opens the original. */
+@Composable
+private fun OpenHint(label: String?, selecting: Boolean) {
+    if (label == null || selecting) return
+    Text(
+        "↗ $label",
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.primary,
+        fontWeight = FontWeight.SemiBold,
+    )
 }
 
 @Composable
@@ -667,7 +730,13 @@ private fun LabeledLine(label: String, value: String) {
 }
 
 @Composable
-private fun RawCard(item: Item, selecting: Boolean = false, selected: Boolean = false, terms: List<String> = emptyList()) {
+private fun RawCard(
+    item: Item,
+    selecting: Boolean = false,
+    selected: Boolean = false,
+    terms: List<String> = emptyList(),
+    openLabel: String? = null,
+) {
     val t = item.triage
     val mark = highlightStyle()
     val (verdict, color) = when {
@@ -689,6 +758,7 @@ private fun RawCard(item: Item, selecting: Boolean = false, selected: Boolean = 
             Text(highlight(item.body, terms, mark), style = MaterialTheme.typography.bodyMedium)
             SnippetLines(item.snippets, terms)
             Text(verdict, style = MaterialTheme.typography.bodySmall, color = if (color == Color.Unspecified) Color.Gray else color)
+            OpenHint(openLabel, selecting)
         }
     }
 }

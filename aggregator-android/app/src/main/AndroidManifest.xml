@@ -5,9 +5,14 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- To open the Tailscale app from the join screen ("Can't reach the server"). -->
+    <!-- To open Tailscale from the join screen, and a chat's app when its item is tapped. -->
     <queries>
         <package android:name="com.tailscale.ipn" />
+        <package android:name="com.facebook.orca" />
+        <package android:name="com.facebook.mlite" />
+        <package android:name="com.whatsapp" />
+        <package android:name="org.telegram.messenger" />
+        <package android:name="com.viber.voip" />
     </queries>
 
     <!-- Cleartext HTTP is used only to reach your own server over Tailscale,

@@ -24,6 +24,7 @@ class MessageListenerService : NotificationListenerService() {
             return
         }
         if (parsed.isEmpty()) return
+        rememberChat(kind, sbn, parsed)
 
         val app = applicationContext as ListenerApp
         app.appScope.launch {
@@ -49,6 +50,24 @@ class MessageListenerService : NotificationListenerService() {
                 UploadWorker.enqueue(app)
             }
         }
+    }
+
+    /** Chats whose notifications are still on screen can be opened from the app right away. */
+    override fun onListenerConnected() {
+        val active = try {
+            activeNotifications ?: return
+        } catch (e: RuntimeException) {
+            return
+        }
+        for (sbn in active) {
+            val kind = WatchedApps.kinds[sbn.packageName] ?: continue
+            val parsed = runCatching { NotificationParser.parse(sbn) }.getOrNull() ?: continue
+            rememberChat(kind, sbn, parsed)
+        }
+    }
+
+    private fun rememberChat(kind: String, sbn: StatusBarNotification, parsed: List<ParsedMessage>) {
+        parsed.map { it.conversation }.distinct().filter { it != "Me" }.forEach { ChatLinks.remember(kind, it, sbn.notification.contentIntent) }
     }
 
     private companion object {
