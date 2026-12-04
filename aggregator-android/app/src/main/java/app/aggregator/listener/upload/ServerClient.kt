@@ -46,7 +46,24 @@ data class UsageSummary(
     val bySource: List<UsageRow>,
     val byPurpose: List<UsageRow>,
     val byDay: List<UsageRow>,
+    /** This week's AI use against the person's weekly share (null for an older server). */
+    val week: WeekShare? = null,
+    /** Owner only: everyone's week. */
+    val users: List<UserWeek> = emptyList(),
 )
+
+/** A person's AI use this week. [capUsd] null = no cap; [paused] = share used up until [resetsLabel]. */
+data class WeekShare(
+    val spentUsd: Double,
+    val capPercent: Double?,
+    val capUsd: Double?,
+    val paused: Boolean,
+    val resetsLabel: String,
+)
+data class UserWeek(val name: String, val isAdmin: Boolean, val week: WeekShare)
+
+/** Who the token belongs to. */
+data class Me(val name: String, val isAdmin: Boolean, val week: WeekShare?)
 
 /** Answer to the news page the phone sent: which posts to open next. */
 data class CaptureList(val ready: Boolean, val reason: String?, val listed: Int, val skipped: Int, val fetch: List<JSONObject>)
@@ -196,7 +213,17 @@ class ServerClient(private val baseUrl: String, private val token: String) {
             bySource = rows("by_source", "name"),
             byPurpose = rows("by_purpose", "label"),
             byDay = rows("by_day", "day"),
+            week = json.optJSONObject("week")?.toWeek(),
+            users = json.optJSONArray("users")?.objects().orEmpty().map {
+                UserWeek(it.optString("name"), it.optBoolean("is_admin"), it.toWeek())
+            },
         )
+    }
+
+    /** Who this token belongs to (throws ServerException 401 for a wrong token). */
+    fun me(): Me {
+        val json = JSONObject(ok("GET", "/me"))
+        return Me(json.optString("name"), json.optBoolean("is_admin"), json.optJSONObject("week")?.toWeek())
     }
 
     // ---------- websites ----------
@@ -362,6 +389,16 @@ private fun JSONObject.longs(key: String): List<Long> =
     optJSONArray(key)?.let { a -> (0 until a.length()).map { a.getLong(it) } }.orEmpty()
 
 private fun JSONObject.str(key: String): String? = if (isNull(key)) null else optString(key).ifBlank { null }
+
+private fun JSONObject.dbl(key: String): Double? = if (!has(key) || isNull(key)) null else optDouble(key)
+
+private fun JSONObject.toWeek() = WeekShare(
+    spentUsd = optDouble("spent_usd", 0.0),
+    capPercent = dbl("cap_percent"),
+    capUsd = dbl("cap_usd"),
+    paused = optBoolean("paused"),
+    resetsLabel = optString("resets_label"),
+)
 
 private fun JSONObject.toSource() = Source(
     id = getLong("id"),

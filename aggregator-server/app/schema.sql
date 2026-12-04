@@ -169,3 +169,34 @@ CREATE TABLE IF NOT EXISTS deleted_items (
     PRIMARY KEY (source_id, external_id)
 );
 CREATE INDEX IF NOT EXISTS deleted_items_hash ON deleted_items (source_id, content_hash);
+
+-- v0.5: several people on one server. Every source, Google account, phone, setting and AI
+-- call belongs to a user; items, summaries, links and matches belong to a source. The owner
+-- (APP_API_TOKEN) gets everything collected before this version (app.users.bootstrap).
+CREATE TABLE IF NOT EXISTS users (
+    id                  BIGSERIAL PRIMARY KEY,
+    name                TEXT NOT NULL UNIQUE,
+    token_hash          TEXT NOT NULL UNIQUE,     -- sha256 of the user's API token
+    is_admin            BOOLEAN NOT NULL DEFAULT FALSE,
+    weekly_cap_percent  NUMERIC(6, 2),            -- share of the estimated weekly Claude limit; NULL = no cap
+    cap_alert_week      TIMESTAMPTZ,              -- the week the "AI paused" push was sent for
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS user_settings (
+    user_id  BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    key      TEXT NOT NULL,
+    value    JSONB NOT NULL,
+    PRIMARY KEY (user_id, key)
+);
+ALTER TABLE sources ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES users(id) ON DELETE CASCADE;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES users(id) ON DELETE CASCADE;
+ALTER TABLE google_accounts ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES users(id) ON DELETE CASCADE;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES users(id) ON DELETE CASCADE;
+ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES users(id) ON DELETE SET NULL;
+-- two people can follow the same group chat, course or website, each with their own copy
+ALTER TABLE sources DROP CONSTRAINT IF EXISTS sources_kind_external_ref_key;
+CREATE UNIQUE INDEX IF NOT EXISTS sources_user_kind_ref ON sources (user_id, kind, external_ref);
+ALTER TABLE google_accounts DROP CONSTRAINT IF EXISTS google_accounts_email_key;
+CREATE UNIQUE INDEX IF NOT EXISTS google_accounts_user_email ON google_accounts (user_id, email);
+CREATE INDEX IF NOT EXISTS ai_usage_user_time ON ai_usage (user_id, created_at);
+CREATE INDEX IF NOT EXISTS devices_user ON devices (user_id);

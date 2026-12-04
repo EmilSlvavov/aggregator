@@ -27,6 +27,9 @@ def init_schema() -> None:
         conn.execute("SELECT pg_advisory_lock(%s)", (_SCHEMA_LOCK_ID,))
         try:
             conn.execute(sql)
+            from . import users
+
+            users.bootstrap(conn)
             conn.commit()
         finally:
             conn.execute("SELECT pg_advisory_unlock(%s)", (_SCHEMA_LOCK_ID,))

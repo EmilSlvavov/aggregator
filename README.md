@@ -143,6 +143,52 @@ summaries, explored links, matches and pending push). A tiny tombstone (source, 
 being collected again by the next Classroom or website check, or by a chat notification that re-posts older
 messages. Tombstones are pruned after a year.
 
+## Several people on one server (v0.5)
+
+Each person has their own token and sees only their own chats, courses, websites, Google account,
+notifications, settings and AI usage. The same group chat, course or website can be followed by
+two people; each gets their own copy. Matching only links facts within one person's items.
+
+**After updating:** everything collected so far belongs to you (the *owner*), and your phone keeps
+using the same token (`APP_API_TOKEN` in `.env`).
+
+### Add a friend
+
+1. On the server:
+   ```bash
+   cd ~/aggregator/aggregator-server && ./update.sh
+   docker compose exec api python -m app.users add ana     # prints ana's token (shown once)
+   ```
+2. Tailscale admin console → **Machines → aggregator → ⋯ → Share** → invite the friend's Tailscale
+   account. They can reach only that machine.
+3. On the friend's phone: install Tailscale (accept the share) and the APK, then
+   **Settings → Server**: `http://<the server's 100.x address>:8000` + their token → **Save & test**
+   (shows "Connected as ana") → notification access, battery Unrestricted → **Push notifications →
+   Enable & test** → **Sources → + Add**: Connect Google account (their own), websites, chats.
+
+### Weekly AI share
+
+Everyone's AI runs on the owner's Claude plan. A new user gets a weekly share of
+**10% of the estimated weekly limit** (`CLAUDE_WEEKLY_LIMIT_USD`, default $50 API-equivalent, so $5).
+Anthropic doesn't publish the real limit; adjust the estimate in `.env` if you learn better, and set
+`AI_WEEK_RESET` to when your Claude weekly limit resets (Claude → Settings → Usage).
+
+When a share is used up, that person gets one push: **"AI paused until Mon 00:00"**. Their messages,
+posts and grades keep being collected and are readable in the app; the AI work waits and runs after
+the reset (an older backlog becomes one "Imported N older items" push). Others are not affected, and
+the AI lane takes turns, so one person's big import doesn't hold up anyone else.
+**Settings → AI usage** shows your share; the owner also sees everyone's week.
+
+```bash
+docker compose exec api python -m app.users list               # people, phones, this week's AI use
+docker compose exec api python -m app.users cap ana 15         # change the share (percent); "off" = no cap
+docker compose exec api python -m app.users token ana          # new token; the old one stops working
+docker compose exec api python -m app.users remove ana --yes   # delete ana and all of ana's data
+```
+
+If a phone switches to another person's token, tap **Push notifications → Enable & test** again so
+pushes go to the new person. The server owner can technically read everything stored on the server.
+
 ## How the pieces fit
 
 ```

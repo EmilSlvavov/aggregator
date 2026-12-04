@@ -50,6 +50,7 @@ import app.aggregator.listener.capture.WatchedApps
 import app.aggregator.listener.data.CapturedMessage
 import app.aggregator.listener.data.UploadState
 import app.aggregator.listener.upload.ServerClient
+import app.aggregator.listener.upload.ServerException
 import app.aggregator.listener.upload.Settings
 import app.aggregator.listener.upload.UploadWorker
 import kotlinx.coroutines.Dispatchers
@@ -179,7 +180,7 @@ private fun ServerCard(pendingCount: Int) {
             OutlinedTextField(
                 value = token,
                 onValueChange = { token = it },
-                label = { Text("API token (APP_API_TOKEN)") },
+                label = { Text("API token (your personal token)") },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth(),
@@ -200,8 +201,18 @@ private fun ServerCard(pendingCount: Int) {
                     scope.launch {
                         status = withContext(Dispatchers.IO) {
                             try {
-                                val result = ServerClient(settings.serverUrl, settings.apiToken).health()
-                                if (result.code == 200) "✅ Server reachable" else "⚠️ HTTP ${result.code}"
+                                val client = ServerClient(settings.serverUrl, settings.apiToken)
+                                val result = client.health()
+                                if (result.code != 200) {
+                                    "⚠️ HTTP ${result.code}"
+                                } else {
+                                    try {
+                                        "✅ Connected as ${client.me().name}"
+                                    } catch (e: ServerException) {
+                                        if (e.code == 401) "❌ Server reachable, but the API token is wrong"
+                                        else "✅ Server reachable (${e.message})"
+                                    }
+                                }
                             } catch (e: IOException) {
                                 "❌ ${e.message ?: "unreachable"} (is Tailscale on?)"
                             }

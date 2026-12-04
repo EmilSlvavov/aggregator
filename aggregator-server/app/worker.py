@@ -5,8 +5,11 @@ match facts across sources, send push notifications.
 I/O lane (fast, no AI): Classroom syncs, Gmail trigger checks, and the scheduler that queues them.
 
 When the subscription's usage limit is hit, AI jobs wait and resume after the window resets.
+Several people can share the server: the AI lane takes turns between them, and a person whose
+weekly AI share (users.weekly_cap_percent) is used up waits until the week resets.
 """
 
+import itertools
 import logging
 import os
 import signal
@@ -53,20 +56,32 @@ class PermanentError(RuntimeError):
 
 # ---------- queue ----------
 
+_last_served: dict[int, int] = {}  # AI lane: user -> sequence number of their last job taken
+_serve_seq = itertools.count()
+
+
 def claim_job(kinds: list[str]) -> dict | None:
+    """Next ready job. For AI work: users take turns (the one served longest ago goes first),
+    and users whose weekly AI share is used up are skipped until the week resets."""
+    ai = bool(set(kinds) & set(AI_KINDS))
+    skip = usage.blocked_users() if ai else []
+    turn = sorted(_last_served, key=_last_served.get) if ai else []
     with db.pool().connection() as conn:
         job = conn.execute(
             """UPDATE jobs SET status = 'running', updated_at = now()
                 WHERE id = (SELECT id FROM jobs
-                             WHERE status = 'queued' AND run_after <= now() AND kind = ANY(%s)
-                             ORDER BY id
+                             WHERE status = 'queued' AND run_after <= now() AND kind = ANY(%(kinds)s)
+                               AND (user_id IS NULL OR NOT user_id = ANY(%(skip)s::bigint[]))
+                             ORDER BY array_position(%(turn)s::bigint[], user_id) NULLS FIRST, id
                              FOR UPDATE SKIP LOCKED
                              LIMIT 1)
             RETURNING *""",
-            (kinds,),
+            {"kinds": kinds, "skip": skip, "turn": turn},
         ).fetchone()
         conn.commit()
-        return job
+    if ai and job is not None and job["user_id"] is not None:
+        _last_served[job["user_id"]] = next(_serve_seq)
+    return job
 
 
 def finish(job_id: int, status: str, error: str | None = None, *, delay_min: int = 0, attempt: bool = False) -> None:
@@ -143,8 +158,8 @@ def analyze_item(raw_item_id: int) -> None:
     item, source = load_item(raw_item_id)
     if item is None or source is None or not source["enabled"]:
         return
-    usage.set_context(source_id=source["id"], raw_item_id=item["id"])
-    settings = store.get_settings()
+    usage.set_context(user_id=source["user_id"], source_id=source["id"], raw_item_id=item["id"])
+    settings = store.get_settings(source["user_id"])
     if (item.get("metadata") or {}).get("classroom_type") == "grade":
         analyze_grade(item, source, settings)
         return
@@ -222,8 +237,8 @@ def explore_link(resource_id: int) -> None:
     item, source = load_item(res["raw_item_id"])
     if item is None or source is None or not source["enabled"]:
         return
-    usage.set_context(source_id=source["id"], raw_item_id=item["id"])
-    settings = store.get_settings()
+    usage.set_context(user_id=source["user_id"], source_id=source["id"], raw_item_id=item["id"])
+    settings = store.get_settings(source["user_id"])
     fetched = links.fetch(res["url"], settings["allowed_domains"])
     if fetched.status != "ok" or not fetched.content.strip():
         with db.pool().connection() as conn:
@@ -271,7 +286,7 @@ def explore_link(resource_id: int) -> None:
 
 
 def match_item(item: dict, source: dict, facts: dict) -> list[dict]:
-    """Embed the new fact, find similar recent facts from any source, confirm with the AI."""
+    """Embed the new fact, find similar recent facts in the same person's sources, confirm with the AI."""
     from . import embeddings
 
     text = " ".join(filter(None, [facts.get("title"), facts.get("summary"), facts.get("deadline"),
@@ -289,9 +304,10 @@ def match_item(item: dict, source: dict, facts: dict) -> list[dict]:
                  JOIN raw_items r ON r.id = e.raw_item_id
                  JOIN sources s ON s.id = r.source_id
                 WHERE e.raw_item_id <> %s AND r.deleted_at IS NULL AND r.collected_at > now() - interval '60 days'
+                  AND s.user_id = %s
                 ORDER BY e.embedding <=> %s::vector
                 LIMIT 3""",
-            (vector, item["id"], vector),
+            (vector, item["id"], source["user_id"], vector),
         ).fetchall()
         conn.commit()
 
@@ -360,32 +376,35 @@ def flush_notifications() -> None:
     for backlog, quiet, max_wait in ((False, FRESH_QUIET_SECONDS, FRESH_MAX_WAIT_SECONDS),
                                      (True, BACKLOG_QUIET_SECONDS, BACKLOG_MAX_WAIT_SECONDS)):
         with db.pool().connection() as conn:
-            rows = conn.execute(
-                """SELECT n.*, s.name AS source_name,
+            pending = conn.execute(
+                """SELECT n.*, s.name AS source_name, s.user_id,
                           extract(epoch FROM now() - n.created_at) AS age
-                     FROM notifications n LEFT JOIN sources s ON s.id = n.source_id
+                     FROM notifications n JOIN sources s ON s.id = n.source_id
                      LEFT JOIN raw_items r ON r.id = n.raw_item_id
                     WHERE n.sent_at IS NULL AND n.backlog = %s
                       AND r.deleted_at IS NULL  -- deleted (maybe undone shortly): don't push
                     ORDER BY n.id""",
                 (backlog,),
             ).fetchall()
-        if not rows:
-            continue
-        newest_age, oldest_age = rows[-1]["age"], rows[0]["age"]
-        if newest_age < quiet and oldest_age < max_wait:
-            continue  # still arriving; wait so they go out together
-        if len(rows) == 1 or (not backlog and len(rows) <= MAX_SINGLE_PUSHES):
-            for r in rows:
-                fcm.send_to_all(r["title"], r["body"], {"source_id": str(r["source_id"]), "item_id": str(r["raw_item_id"])})
-        else:
-            title, body, data = digest(rows, backlog)
-            fcm.send_to_all(title, body, data)
-        with db.pool().connection() as conn:
-            conn.execute("UPDATE notifications SET sent_at = now() WHERE id = ANY(%s)", ([r["id"] for r in rows],))
-            conn.commit()
-        log.info("sent %s %s notification(s)%s", len(rows), "backlog" if backlog else "fresh",
-                 " as one summary" if len(rows) > 1 and (backlog or len(rows) > MAX_SINGLE_PUSHES) else "")
+        by_user: dict[int, list[dict]] = {}
+        for r in pending:
+            by_user.setdefault(r["user_id"], []).append(r)
+        for user_id, rows in by_user.items():  # each person gets only their own, grouped on their own
+            newest_age, oldest_age = rows[-1]["age"], rows[0]["age"]
+            if newest_age < quiet and oldest_age < max_wait:
+                continue  # still arriving; wait so they go out together
+            if len(rows) == 1 or (not backlog and len(rows) <= MAX_SINGLE_PUSHES):
+                for r in rows:
+                    fcm.send_to_user(user_id, r["title"], r["body"],
+                                     {"source_id": str(r["source_id"]), "item_id": str(r["raw_item_id"])})
+            else:
+                title, body, data = digest(rows, backlog)
+                fcm.send_to_user(user_id, title, body, data)
+            with db.pool().connection() as conn:
+                conn.execute("UPDATE notifications SET sent_at = now() WHERE id = ANY(%s)", ([r["id"] for r in rows],))
+                conn.commit()
+            log.info("sent %s %s notification(s) to user %s%s", len(rows), "backlog" if backlog else "fresh", user_id,
+                     " as one summary" if len(rows) > 1 and (backlog or len(rows) > MAX_SINGLE_PUSHES) else "")
 
 
 def digest(rows: list[dict], backlog: bool) -> tuple[str, str, dict]:
@@ -435,12 +454,14 @@ def select_posts(source: dict, posts: list, backfill: bool, *, allow_ai: bool = 
     the ones skipped are stored (title only) so they count as seen. Returns (to_read, skipped)."""
     from . import websites  # noqa: F401  (Post type)
 
-    usage.set_context(source_id=source["id"])
+    usage.set_context(user_id=source["user_id"], source_id=source["id"])
+    if usage.is_blocked(source["user_id"]):
+        allow_ai = False  # weekly AI share used up: read the newest posts without the headline filter
     known = store.known_external_ids(source["id"], [p.external_id for p in posts])
     new = [p for p in posts if p.external_id not in known]
     if not backfill:
         return new[:MAX_NEW_PER_SYNC], 0
-    cutoff = datetime.now(timezone.utc) - timedelta(days=int(store.get_settings()["website_backfill_days"]))
+    cutoff = datetime.now(timezone.utc) - timedelta(days=int(store.get_settings(source["user_id"])["website_backfill_days"]))
     new = [p for p in new if p.published_at is None or p.published_at >= cutoff]
     if len(new) <= TITLE_FILTER_MIN:
         return new, 0
@@ -524,32 +545,34 @@ _last_sync: dict[int, float] = {}
 
 
 def scheduler_tick() -> None:
-    settings = store.get_settings()
     now = time.time()
+    settings_of: dict[int, dict] = {}
+
+    def setting(user_id: int, key: str) -> int:
+        if user_id not in settings_of:
+            settings_of[user_id] = store.get_settings(user_id)
+        return int(settings_of[user_id][key])
+
     with db.pool().connection() as conn:
-        courses = conn.execute("SELECT id FROM sources WHERE kind = 'classroom' AND enabled").fetchall()
+        courses = conn.execute("SELECT id, user_id FROM sources WHERE kind = 'classroom' AND enabled").fetchall()
         accounts = conn.execute(
-            """SELECT id FROM google_accounts
-                WHERE status = 'ok'
-                  AND (last_polled_at IS NULL OR last_polled_at < now() - make_interval(secs => %s))""",
-            (int(settings["gmail_poll_seconds"]),),
-        ).fetchall() if config.google_enabled() else []
+            """SELECT id, user_id, extract(epoch FROM now() - last_polled_at) AS since FROM google_accounts
+                WHERE status = 'ok'""").fetchall() if config.google_enabled() else []
+        sites = conn.execute(
+            """SELECT id, user_id, extract(epoch FROM now() - last_run_at) AS since FROM sources
+                WHERE kind = 'website' AND enabled AND COALESCE(config->>'mode', 'server') = 'server'""").fetchall()
     for c in courses:
-        if now - _last_sync.get(c["id"], 0) >= int(settings["classroom_poll_minutes"]) * 60:
+        if now - _last_sync.get(c["id"], 0) >= setting(c["user_id"], "classroom_poll_minutes") * 60:
             _last_sync[c["id"]] = now
             store.enqueue("sync_classroom", {"source_id": c["id"]}, unique=True)
     for a in accounts:
-        store.enqueue("poll_gmail", {"account_id": a["id"]}, unique=True)
-    with db.pool().connection() as conn:
-        sites = conn.execute(
-            """SELECT id FROM sources
-                WHERE kind = 'website' AND enabled AND COALESCE(config->>'mode', 'server') = 'server'
-                  AND (last_run_at IS NULL OR last_run_at < now() - make_interval(hours => %s))""",
-            (int(settings["website_poll_hours"]),),
-        ).fetchall()
+        if a["since"] is None or a["since"] >= setting(a["user_id"], "gmail_poll_seconds"):
+            store.enqueue("poll_gmail", {"account_id": a["id"]}, unique=True)
     for site in sites:
-        store.enqueue("sync_website", {"source_id": site["id"]}, unique=True)
+        if site["since"] is None or site["since"] >= setting(site["user_id"], "website_poll_hours") * 3600:
+            store.enqueue("sync_website", {"source_id": site["id"]}, unique=True)
     flush_notifications()
+    usage.send_cap_alerts()
     purged = store.purge_deleted()
     if purged:
         log.info("purged %s deleted item(s)", purged)
