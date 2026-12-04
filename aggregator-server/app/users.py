@@ -1,7 +1,8 @@
 """People who use this server. Each has their own token, sources, Google accounts, phones,
 settings and AI usage; nobody sees anyone else's data.
 
-The owner (admin) is the token in APP_API_TOKEN (.env). Others are added on the server:
+The owner (admin) is the token in APP_API_TOKEN (.env). Others are invited from the owner's app
+(Settings → People → Invite), or added on the server:
 
     docker compose exec api python -m app.users add ana            # prints ana's token
     docker compose exec api python -m app.users list
@@ -37,6 +38,86 @@ def authenticate(token: str) -> dict | None:
 def get(name: str) -> dict | None:
     with db.pool().connection() as conn:
         return conn.execute("SELECT * FROM users WHERE name = %s", (name,)).fetchone()
+
+
+def get_by_id(user_id: int) -> dict | None:
+    with db.pool().connection() as conn:
+        return conn.execute("SELECT * FROM users WHERE id = %s", (user_id,)).fetchone()
+
+
+def is_owner(user: dict) -> bool:
+    """The APP_API_TOKEN holder: can't be removed and keeps the token from .env."""
+    return user["token_hash"] == hash_token(os.environ.get("APP_API_TOKEN", ""))
+
+
+class UserError(ValueError):
+    """A request that can't be done (name taken, owner can't be removed, ...)."""
+
+
+def create(name: str, cap_percent: float | None = DEFAULT_CAP_PERCENT, admin: bool = False) -> tuple[dict, str]:
+    """Adds a person; returns (user, token). The token is shown only now."""
+    name = " ".join(name.split())
+    if not 1 <= len(name) <= 40:
+        raise UserError("name must be 1-40 characters")
+    if cap_percent is not None and not 0 <= cap_percent <= 100:
+        raise UserError("weekly share must be between 0 and 100 percent")
+    if get(name):
+        raise UserError(f"{name} already exists")
+    token = secrets.token_hex(32)
+    with db.pool().connection() as conn:
+        user = conn.execute(
+            """INSERT INTO users (name, token_hash, is_admin, weekly_cap_percent) VALUES (%s, %s, %s, %s)
+               ON CONFLICT (name) DO NOTHING RETURNING *""",
+            (name, hash_token(token), admin, cap_percent)).fetchone()
+        conn.commit()
+    if user is None:
+        raise UserError(f"{name} already exists")
+    return user, token
+
+
+def new_token(user: dict) -> str:
+    """Gives the person a new token; the old one stops working at once."""
+    if is_owner(user):
+        raise UserError("The owner's token is APP_API_TOKEN in .env: change it there and run ./update.sh")
+    token = secrets.token_hex(32)
+    with db.pool().connection() as conn:
+        conn.execute("UPDATE users SET token_hash = %s WHERE id = %s", (hash_token(token), user["id"]))
+        conn.commit()
+    return token
+
+
+def set_cap(user: dict, cap_percent: float | None) -> None:
+    if cap_percent is not None and not 0 <= cap_percent <= 100:
+        raise UserError("weekly share must be between 0 and 100 percent")
+    with db.pool().connection() as conn:
+        conn.execute("UPDATE users SET weekly_cap_percent = %s, cap_alert_week = NULL WHERE id = %s",
+                     (cap_percent, user["id"]))
+        conn.commit()
+    from . import usage
+    usage._blocked_cache["at"] = 0.0  # takes effect for the next AI job
+
+
+def remove(user: dict) -> None:
+    """Deletes the person and all of their sources, items, Google accounts and phones."""
+    if is_owner(user):
+        raise UserError("The owner can't be removed.")
+    with db.pool().connection() as conn:
+        conn.execute("DELETE FROM users WHERE id = %s", (user["id"],))
+        conn.commit()
+
+
+def people() -> list[dict]:
+    """Everyone, with their sources, phones and this week's AI use (for the owner's app)."""
+    from . import usage
+
+    with db.pool().connection() as conn:
+        rows = conn.execute(
+            """SELECT u.*, (SELECT count(*) FROM sources s WHERE s.user_id = u.id AND s.enabled) AS sources,
+                      (SELECT count(*) FROM devices d WHERE d.user_id = u.id) AS phones
+                 FROM users u ORDER BY u.id""").fetchall()
+    return [{"id": u["id"], "name": u["name"], "is_admin": u["is_admin"], "is_owner": is_owner(u),
+             "sources": u["sources"], "phones": u["phones"], "created_at": u["created_at"],
+             "week": usage.user_week(u)} for u in rows]
 
 
 def bootstrap(conn) -> None:
@@ -79,7 +160,7 @@ def bootstrap(conn) -> None:
 def _week_line(user: dict) -> str:
     from . import usage
 
-    w = usage.user_week(user)
+    w = user.get("week") or usage.user_week(user)
     cap = (f"cap {w['cap_percent']:g}% ≈ ${w['cap_usd']:.2f}" if w["cap_usd"] is not None else "no cap")
     paused = "  ** AI paused until " + w["resets_label"] + " **" if w["paused"] else ""
     return f"this week ${w['spent_usd']:.2f} · {cap}{paused}"
@@ -118,13 +199,15 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     db.init_schema()
+    try:
+        _run(args)
+    except UserError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
+def _run(args) -> None:
     if args.cmd == "list":
-        with db.pool().connection() as conn:
-            rows = conn.execute(
-                """SELECT u.*, (SELECT count(*) FROM sources s WHERE s.user_id = u.id AND s.enabled) AS sources,
-                          (SELECT count(*) FROM devices d WHERE d.user_id = u.id) AS phones
-                     FROM users u ORDER BY u.id""").fetchall()
-        for u in rows:
+        for u in people():
             role = " (admin)" if u["is_admin"] else ""
             print(f"{u['name']}{role}: {u['sources']} source(s) on, {u['phones']} phone(s) · {_week_line(u)}")
         return
@@ -133,11 +216,7 @@ def main(argv: list[str] | None = None) -> None:
         if get(args.name):
             raise SystemExit(f"{args.name} already exists (use 'token {args.name}' for a new token)")
         cap = None if args.admin and args.cap is None else _parse_cap(args.cap or str(DEFAULT_CAP_PERCENT))
-        token = secrets.token_hex(32)
-        with db.pool().connection() as conn:
-            conn.execute("INSERT INTO users (name, token_hash, is_admin, weekly_cap_percent) VALUES (%s, %s, %s, %s)",
-                         (args.name, hash_token(token), args.admin, cap))
-            conn.commit()
+        _, token = create(args.name, cap, args.admin)
         print(f"Added {args.name}" + (f" with a weekly AI share of {cap:g}%." if cap is not None else " (no AI cap)."))
         _print_token(args.name, token)
         return
@@ -147,29 +226,17 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(f"no user called {args.name}")
 
     if args.cmd == "cap":
-        cap = _parse_cap(args.percent)
-        with db.pool().connection() as conn:
-            conn.execute("UPDATE users SET weekly_cap_percent = %s, cap_alert_week = NULL WHERE id = %s",
-                         (cap, user["id"]))
-            conn.commit()
+        set_cap(user, _parse_cap(args.percent))
         print(f"{args.name}: {_week_line(get(args.name))}")
     elif args.cmd == "token":
-        if user["is_admin"] and user["token_hash"] == hash_token(os.environ.get("APP_API_TOKEN", "")):
-            raise SystemExit("The owner's token is APP_API_TOKEN in .env: change it there and run ./update.sh")
-        token = secrets.token_hex(32)
-        with db.pool().connection() as conn:
-            conn.execute("UPDATE users SET token_hash = %s WHERE id = %s", (hash_token(token), user["id"]))
-            conn.commit()
-        _print_token(args.name, token)
+        _print_token(args.name, new_token(user))
     elif args.cmd == "remove":
-        if user["token_hash"] == hash_token(os.environ.get("APP_API_TOKEN", "")):
+        if is_owner(user):
             raise SystemExit("The owner can't be removed.")
         if not args.yes:
             raise SystemExit(f"This deletes {args.name} and all of their sources, items and Google accounts. "
                              f"Run again with --yes to do it.")
-        with db.pool().connection() as conn:
-            conn.execute("DELETE FROM users WHERE id = %s", (user["id"],))
-            conn.commit()
+        remove(user)
         print(f"Removed {args.name} and all of their data.")
 
 

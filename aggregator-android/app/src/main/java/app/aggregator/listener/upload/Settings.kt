@@ -18,6 +18,11 @@ class Settings(context: Context) {
         get() = prefs.getBoolean(KEY_UPLOAD, false)
         set(value) = prefs.edit().putBoolean(KEY_UPLOAD, value).apply()
 
+    /** Owner: the Tailscale share link put into invites (optional). */
+    var tailscaleInvite: String
+        get() = prefs.getString(KEY_TS_INVITE, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_TS_INVITE, value.trim()).apply()
+
     val isUploadConfigured: Boolean
         get() = uploadEnabled && serverUrl.isNotBlank() && apiToken.isNotBlank()
 
@@ -25,6 +30,7 @@ class Settings(context: Context) {
         const val KEY_URL = "server_url"
         const val KEY_TOKEN = "api_token"
         const val KEY_UPLOAD = "upload_enabled"
+        const val KEY_TS_INVITE = "tailscale_invite"
         const val DEFAULT_URL = "http://aggregator:8000"
     }
 }

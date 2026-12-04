@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import HTMLResponse
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
@@ -30,6 +31,15 @@ def current_user(x_api_key: str = Header(default="")) -> dict:
 
 User = Annotated[dict, Depends(current_user)]
 auth = [Depends(current_user)]
+
+
+def admin_user(user: User) -> dict:
+    if not user["is_admin"]:
+        raise HTTPException(status_code=403, detail="only the server owner can manage people")
+    return user
+
+
+Admin = Annotated[dict, Depends(admin_user)]
 
 
 # ---------- models ----------
@@ -101,6 +111,110 @@ def app_config() -> dict:
 def me(user: User) -> dict:
     """Who this token belongs to, and their weekly AI share."""
     return {"name": user["name"], "is_admin": user["is_admin"], "week": usage.user_week(user)}
+
+
+# ---------- people (owner only) ----------
+
+class PersonIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    cap_percent: float | None = Field(default=users.DEFAULT_CAP_PERCENT, ge=0, le=100)
+
+
+class PersonPatch(BaseModel):
+    cap_percent: float | None = Field(default=None, ge=0, le=100)  # null = no cap
+
+
+def _person(person_id: int) -> dict:
+    person = users.get_by_id(person_id)
+    if person is None:
+        raise HTTPException(status_code=404, detail="no such person")
+    return person
+
+
+def _user_call(fn, *args):
+    try:
+        return fn(*args)
+    except users.UserError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/people")
+def list_people(_: Admin) -> list[dict]:
+    return users.people()
+
+
+@app.post("/people", status_code=201)
+def invite_person(_: Admin, body: PersonIn) -> dict:
+    """Adds a person and returns their token (only now): the app puts it in an invite link."""
+    person, token = _user_call(users.create, body.name, body.cap_percent)
+    return {"id": person["id"], "name": person["name"], "token": token}
+
+
+@app.patch("/people/{person_id}")
+def update_person(_: Admin, person_id: int, body: PersonPatch) -> dict:
+    person = _person(person_id)
+    if "cap_percent" in body.model_fields_set:
+        _user_call(users.set_cap, person, body.cap_percent)
+    return next(p for p in users.people() if p["id"] == person_id)
+
+
+@app.post("/people/{person_id}/token")
+def renew_token(_: Admin, person_id: int) -> dict:
+    """A new invite for someone: their old token (and any phone using it) stops working."""
+    person = _person(person_id)
+    return {"id": person["id"], "name": person["name"], "token": _user_call(users.new_token, person)}
+
+
+@app.delete("/people/{person_id}", status_code=204)
+def remove_person(_: Admin, person_id: int) -> None:
+    _user_call(users.remove, _person(person_id))
+
+
+_JOIN_PAGE = """<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>Aggregator invite</title>
+<style>
+ body { font-family: system-ui, sans-serif; max-width: 30rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.45; }
+ a.button, button { display: block; width: 100%; box-sizing: border-box; text-align: center; padding: .9rem;
+   margin: .6rem 0; border-radius: .6rem; font-size: 1.05rem; text-decoration: none; border: 0; }
+ a.button { background: #3558d4; color: #fff; } button { background: #e4e7f2; color: #111; }
+ .ok { color: #11743b; } .bad { color: #b00020; } small { color: #555; }
+</style></head><body>
+<h2>Aggregator invite</h2>
+<p class="ok">&#10003; Tailscale is working: this page came from the server.</p>
+<div id="invite">
+ <p id="who">Your invite is ready.</p>
+ <a class="button" id="open" href="#">Open in the Aggregator app</a>
+ <button id="copy" type="button">Copy invite</button>
+ <p><small>Install the Aggregator app first. If the button doesn't open it, tap <b>Copy invite</b>,
+ then in the app go to <b>Settings &rarr; Server &rarr; Paste invite</b>.</small></p>
+</div>
+<p id="error" class="bad" hidden>This invite link is incomplete. Ask for a new one.</p>
+<script>
+ window.onhashchange = () => location.reload();
+ const p = new URLSearchParams(location.hash.slice(1));
+ const token = p.get("t") || "", name = p.get("n") || "";
+ if (!/^[0-9a-f]{64}$/.test(token)) {
+   document.getElementById("invite").hidden = true; document.getElementById("error").hidden = false;
+ } else {
+   if (name) document.getElementById("who").textContent = "Invite for " + name + ".";
+   const q = "server=" + encodeURIComponent(location.origin) + "&token=" + token + "&name=" + encodeURIComponent(name);
+   document.getElementById("open").href =
+     "intent://join?" + q + "#Intent;scheme=aggregator;package=app.aggregator.listener;end";
+   document.getElementById("copy").onclick = () => {
+     const t = document.createElement("textarea"); t.value = location.href; document.body.appendChild(t);
+     t.select(); document.execCommand("copy"); t.remove();
+     document.getElementById("copy").textContent = "Copied. Now open the app: Settings → Paste invite";
+   };
+ }
+</script></body></html>"""
+
+
+@app.get("/join", response_class=HTMLResponse, include_in_schema=False)
+def join_page() -> HTMLResponse:
+    """Opened from an invite link on the new person's phone. The token is in the #fragment, which
+    the browser never sends to the server; the page hands it to the app."""
+    return HTMLResponse(_JOIN_PAGE, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
 
 @app.get("/jobs/stats")
